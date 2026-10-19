@@ -10,6 +10,7 @@ import mimetypes
 import re
 import shutil
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -176,7 +177,7 @@ class MemoryStore:
             session_dir = self.session_dir(workdir, session_id)
             if tool == "task" or kind in {"handoff", "outcome", "needs_clarification"}:
                 path = session_dir / "tasks.jsonl"
-            elif agent == "user" or tool in {"session", "input", "guidance", "capability", "run", "final"}:
+            elif agent == "user" or tool in {"session", "input", "guidance", "capability", "run", "final", "memory_notice"}:
                 path = session_dir / "chat.jsonl"
             else:
                 safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "-", str(agent)).strip("-")[:40] or "unknown"
@@ -271,6 +272,16 @@ class MemoryStore:
             records = [rec for rec in self._read_session_file(path) if rec.get("ag") == agent and rec.get("tl") == "state"]
         return sorted(records, key=lambda rec: int(rec.get("id", 0)))
 
+    def latest_agent_record_id(self, workdir: str, session_id: str, agent: str) -> int:
+        """读取某个 Agent 原始日志的最新全局 id。"""
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+            raise ValueError("非法智能体名称")
+        path = self.session_dir(workdir, session_id) / "agents" / str(agent) / "log.jsonl"
+        with self.lock:
+            records = self._read_session_file(path)
+        return max((int(rec.get("id", 0)) for rec in records), default=0)
+
     def conversation_context(
         self,
         workdir: str,
@@ -350,15 +361,147 @@ class MemoryStore:
                 self._atomic_write(path, current)
         return "全局长期记忆" if global_scope else "项目长期记忆"
 
-    def maybe_compress(self, workdir: str, session_id: str, ctx: int) -> None:
-        """超过上下文 65% 时追加压缩视图，原始 Agent 日志保持不变。"""
+    def latest_agent_summary(
+        self,
+        workdir: str,
+        session_id: str,
+        agent: str,
+    ) -> dict[str, Any] | None:
+        """读取某个 Agent 最近一次摘要，供下一次压缩增量合并。"""
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+            raise ValueError("非法智能体名称")
+        path = self.session_dir(workdir, session_id) / "agents" / str(agent) / "sum.jsonl"
+        with self.lock:
+            records = [
+                rec
+                for rec in self._read_session_file(path)
+                if rec.get("tl") == "memory" and rec.get("k") == "summary"
+            ]
+        return records[-1] if records else None
+
+    def write_agent_summary(
+        self,
+        workdir: str,
+        session_id: str,
+        agent: str,
+        summary: str,
+        *,
+        cutoff: int = 0,
+        context_tokens: int = 0,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """追加由摘要器生成的 Agent 记忆，原始日志永不删除。"""
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+            raise ValueError("非法智能体名称")
+        clean = str(summary).strip()
+        if not clean:
+            raise ValueError("Agent 摘要不能为空")
+        with self.lock:
+            session_dir = self.session_dir(workdir, session_id)
+            all_records = self._read_all_records(session_dir)
+            summary_id = max((int(rec.get("id", 0)) for rec in all_records), default=0) + 1
+            payload = {
+                "scope": "agent",
+                "agent": str(agent),
+                "cutoff": int(cutoff),
+                "context_tokens": max(0, int(context_tokens)),
+                **(metadata or {}),
+            }
+            record = {
+                "id": summary_id,
+                "ts": utc_stamp(),
+                "ag": str(agent),
+                "tl": "memory",
+                "k": "summary",
+                "out": clean,
+                "m": payload,
+            }
+            path = session_dir / "agents" / str(agent) / "sum.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                fh.flush()
+            self.last_ids[session_dir] = summary_id
+            self.session_index[self._safe_session_id(session_id)] = str(Path(workdir).resolve())
+            return record
+
+    def maybe_compress(
+        self,
+        workdir: str,
+        session_id: str,
+        ctx: int,
+        *,
+        agent: str | None = None,
+        summarize: Callable[[list[dict[str, Any]], str], str] | None = None,
+    ) -> dict[str, Any] | None:
+        """按上下文窗口追加压缩视图，同时保留原始记录。
+
+        ``agent`` 为空时保留旧的整会话压缩行为，兼容历史调用方；Harness
+        运行时会传入具体角色，使每个角色只压缩自己的 ``log.jsonl``，并写入
+        对应的 ``agents/<role>/sum.jsonl``。运行时传入 ``summarize`` 后，摘要由
+        摘要模型生成；没有摘要器时保留旧的规则型兼容路径。
+        """
 
         with self.lock:
             session_dir = self.session_dir(workdir, session_id)
-            records = self._read_all_records(session_dir, include_summaries=False)
             max_chars = max(int(ctx * 4 * 0.65), 1000)
-            if self._records_size(records) <= max_chars:
-                return
+            if agent is None:
+                records = self._read_all_records(session_dir, include_summaries=False)
+                summary_path = session_dir / "agents" / "manager" / "sum.jsonl"
+                previous = [
+                    rec
+                    for rec in self._read_all_records(session_dir)
+                    if rec.get("tl") == "memory" and rec.get("k") == "summary"
+                    and not (rec.get("m") or {}).get("agent")
+                ]
+                scope = "session"
+                summary_agent = "manager"
+            else:
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+                    raise ValueError("非法智能体名称")
+                safe_agent = str(agent)
+                log_path = session_dir / "agents" / safe_agent / "log.jsonl"
+                records = [rec for rec in self._read_session_file(log_path) if rec.get("k") != "summary"]
+                summary_path = session_dir / "agents" / safe_agent / "sum.jsonl"
+                previous = [
+                    rec
+                    for rec in self._read_session_file(summary_path)
+                    if rec.get("tl") == "memory" and rec.get("k") == "summary"
+                ]
+                scope = "agent"
+                summary_agent = safe_agent
+
+            record_size = self._records_size(records)
+            if not records or record_size <= max_chars:
+                return None
+            latest_cutoff = max((int(rec.get("id", 0)) for rec in records), default=0)
+            previous_cutoff = int((previous[-1].get("m") or {}).get("cutoff", 0)) if previous else 0
+            if previous_cutoff >= latest_cutoff:
+                return None
+            # 触发滞回：已有摘要后，至少积累上下文窗口的 10% 新记录再生成
+            # 下一份摘要，避免每个节点只追加一条事件就反复写 sum.jsonl。
+            if previous:
+                delta = [rec for rec in records if int(rec.get("id", 0)) > previous_cutoff]
+                if self._records_size(delta) < max(1000, int(max_chars * 0.10)):
+                    return None
+
+            # 采用 OpenHands/LangGraph 常见的首部 + 最近尾部策略：旧摘要覆盖
+            # 中间历史，最近 20 条日志继续原样保留，避免摘要发生在半个工具回合中。
+            keep_recent = min(20, max(4, len(records) // 5))
+            eligible = [rec for rec in records if int(rec.get("id", 0)) > previous_cutoff]
+            candidates = eligible[:-keep_recent] if len(eligible) > keep_recent else []
+            if not candidates:
+                return None
+            latest_cutoff = max((int(rec.get("id", 0)) for rec in candidates), default=0)
+            previous_text = str(previous[-1].get("out") or "") if previous else ""
+            if summarize is not None:
+                summary_text = summarize(candidates, previous_text).strip()
+                summary_source = "llm"
+            else:
+                summary_text = ""
+                summary_source = "heuristic"
             runtime_counts: dict[str, int] = {}
             runtime_latest: dict[str, str] = {}
             for rec in records:
@@ -371,28 +514,72 @@ class MemoryStore:
                 {"key": key, "count": runtime_counts[key], "latest": runtime_latest[key]}
                 for key in sorted(runtime_counts)
             ]
-            latest_cutoff = max((int(rec.get("id", 0)) for rec in records), default=0)
-            previous = [
-                rec
-                for rec in self._read_all_records(session_dir)
-                if rec.get("tl") == "memory" and rec.get("k") == "summary"
-            ]
-            if previous and int((previous[-1].get("m") or {}).get("cutoff", 0)) >= latest_cutoff:
-                return
-            summary = {
-                "id": latest_cutoff + 1,
-                "ts": utc_stamp(),
-                "ag": "manager",
-                "tl": "memory",
-                "k": "summary",
-                "out": "旧运行过程已折叠；原始记录仍保存在各 Agent 日志中。",
-                "m": {"old_count": len(records), "cutoff": latest_cutoff, "runtime": detail},
+            if not summary_text:
+                summary_text = (
+                    f"{summary_agent} 旧运行过程已折叠；原始记录仍保存在对应 Agent 日志中。\n"
+                    + json.dumps(detail, ensure_ascii=False)
+                )
+            if scope == "agent":
+                summary = self.write_agent_summary(
+                    workdir,
+                    session_id,
+                    summary_agent,
+                    summary_text,
+                    cutoff=latest_cutoff,
+                    context_tokens=int(ctx),
+                    metadata={
+                        "scope": scope,
+                        "old_count": len(candidates),
+                        "record_chars": record_size,
+                        "threshold_chars": max_chars,
+                        "runtime": detail,
+                        "summary_source": summary_source,
+                        "kept_recent": keep_recent,
+                    },
+                )
+            else:
+                # 兼容旧的无 agent 调用：它仍表示整会话摘要，不能被新
+                # 角色摘要读取器误认为是 manager 的独立摘要。
+                all_records = self._read_all_records(session_dir)
+                summary_id = max((int(rec.get("id", 0)) for rec in all_records), default=0) + 1
+                summary = {
+                    "id": summary_id,
+                    "ts": utc_stamp(),
+                    "ag": "manager",
+                    "tl": "memory",
+                    "k": "summary",
+                    "out": summary_text,
+                    "m": {
+                        "scope": "session",
+                        "agent": None,
+                        "old_count": len(candidates),
+                        "cutoff": latest_cutoff,
+                        "record_chars": record_size,
+                        "context_tokens": int(ctx),
+                        "threshold_chars": max_chars,
+                        "runtime": detail,
+                        "summary_source": summary_source,
+                        "kept_recent": keep_recent,
+                    },
+                }
+                summary_path.parent.mkdir(parents=True, exist_ok=True)
+                with summary_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    fh.flush()
+                self.last_ids[session_dir] = summary_id
+            return {
+                "agent": summary_agent,
+                "scope": scope,
+                "summary_id": summary["id"],
+                "cutoff": latest_cutoff,
+                "old_count": len(candidates),
+                "record_chars": record_size,
+                "context_tokens": int(ctx),
+                "threshold_chars": max_chars,
+                "summary_source": summary_source,
+                "kept_recent": keep_recent,
+                "summary_path": str(summary_path.relative_to(self.root)),
             }
-            path = session_dir / "agents" / "manager" / "sum.jsonl"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
-            self.last_ids[session_dir] = summary["id"]
 
     def _read_project_workdir(self, project_dir: Path) -> str:
         """从项目 project.md 中读取真实项目路径。"""
@@ -513,24 +700,66 @@ class MemoryStore:
         ]
         if not summaries:
             return records
-        summary = summaries[-1]
-        cutoff = int((summary.get("m") or {}).get("cutoff", 0))
         raw = [rec for rec in records if rec.get("k") != "summary"]
-        critical = [rec for rec in raw if int(rec.get("id", 0)) <= cutoff and self._critical(rec)]
-        recent = [rec for rec in raw if int(rec.get("id", 0)) > cutoff]
-        if len(recent) < 20:
-            recent_ids = {int(rec.get("id", 0)) for rec in raw[-(20 - len(recent)) :]}
-            recent = [
-                self._compact_record(rec)
-                for rec in raw
-                if int(rec.get("id", 0)) in recent_ids and rec not in critical
-            ] + recent
-        active = [summary] + critical[-16:] + recent
+
+        # 旧版本的整会话摘要优先沿用旧视图，保证已有会话恢复语义不变。
+        session_summaries = [
+            rec for rec in summaries
+            if not (rec.get("m") or {}).get("agent")
+        ]
+        if session_summaries:
+            summary = session_summaries[-1]
+            cutoff = int((summary.get("m") or {}).get("cutoff", 0))
+            critical = [rec for rec in raw if int(rec.get("id", 0)) <= cutoff and self._critical(rec)]
+            recent = [rec for rec in raw if int(rec.get("id", 0)) > cutoff]
+            if len(recent) < 20:
+                recent_ids = {int(rec.get("id", 0)) for rec in raw[-(20 - len(recent)) :]}
+                recent = [
+                    self._compact_record(rec)
+                    for rec in raw
+                    if int(rec.get("id", 0)) in recent_ids and rec not in critical
+                ] + recent
+            active = [summary] + critical[-16:] + recent
+            unique: dict[int, dict[str, Any]] = {}
+            for rec in active:
+                unique[int(rec.get("id", 0))] = rec
+            return [summary] + [
+                rec for _, rec in sorted(unique.items()) if rec is not summary
+            ]
+
+        # 新版本按角色分别压缩。没有该角色摘要的日志保持完整，角色之间互不
+        # 折叠；这样每个 Agent 都可以依据自己的模型 ctx 独立控制上下文预算。
+        latest_by_agent: dict[str, dict[str, Any]] = {}
+        for summary in summaries:
+            agent = str((summary.get("m") or {}).get("agent") or summary.get("ag") or "").strip()
+            if agent:
+                previous = latest_by_agent.get(agent)
+                if previous is None or int(summary.get("id", 0)) > int(previous.get("id", 0)):
+                    latest_by_agent[agent] = summary
+        active: list[dict[str, Any]] = []
+        covered_agents = set(latest_by_agent)
+        for agent, summary in latest_by_agent.items():
+            cutoff = int((summary.get("m") or {}).get("cutoff", 0))
+            agent_raw = [rec for rec in raw if str(rec.get("ag", "")) == agent]
+            critical = [rec for rec in agent_raw if int(rec.get("id", 0)) <= cutoff and self._critical(rec)]
+            recent = [rec for rec in agent_raw if int(rec.get("id", 0)) > cutoff]
+            if len(recent) < 20:
+                recent_ids = {int(rec.get("id", 0)) for rec in agent_raw[-(20 - len(recent)) :]}
+                recent = [
+                    self._compact_record(rec)
+                    for rec in agent_raw
+                    if int(rec.get("id", 0)) in recent_ids and rec not in critical
+                ] + recent
+            active.extend([summary] + critical[-16:] + recent)
+        active.extend(rec for rec in raw if str(rec.get("ag", "")) not in covered_agents)
         unique: dict[int, dict[str, Any]] = {}
         for rec in active:
             unique[int(rec.get("id", 0))] = rec
-        return [summary] + [
-            rec for _, rec in sorted(unique.items()) if rec is not summary
+        summaries_first = [
+            rec for _, rec in sorted(unique.items()) if rec.get("k") == "summary"
+        ]
+        return summaries_first + [
+            rec for _, rec in sorted(unique.items()) if rec.get("k") != "summary"
         ]
 
     @staticmethod
@@ -656,7 +885,11 @@ class MemoryStore:
         """从完整会话记录中提取前端对话窗口需要恢复的消息。"""
 
         messages: list[dict[str, str]] = []
+        run_index = 0
+        seen_compression_notices: set[str] = set()
         for rec in records:
+            if rec.get("ag") == "manager" and rec.get("tl") == "run" and rec.get("k") == "start":
+                run_index += 1
             if (
                 rec.get("ag") == "user"
                 and rec.get("tl") in {"input", "guidance"}
@@ -669,6 +902,23 @@ class MemoryStore:
                         "id": str(rec.get("id", "")),
                         "role": "agent",
                         "content": self._format_result(rec),
+                    }
+                )
+            if rec.get("ag") == "manager" and rec.get("tl") == "memory_notice" and rec.get("k") == "message":
+                meta = rec.get("m") if isinstance(rec.get("m"), dict) else {}
+                agent = str(meta.get("agent") or "manager")
+                # 新记录带有运行级 key；旧记录没有该字段时按最近的
+                # manager/run/start 和角色生成兼容 key。这样历史会话即使
+                # 曾经写入多条重复提示，恢复到聊天窗口也只显示一次。
+                notice_key = str(meta.get("notice_key") or f"legacy:{run_index}:{agent}")
+                if notice_key in seen_compression_notices:
+                    continue
+                seen_compression_notices.add(notice_key)
+                messages.append(
+                    {
+                        "id": str(rec.get("id", "")),
+                        "role": "agent",
+                        "content": str(rec.get("out", "")),
                     }
                 )
         return messages

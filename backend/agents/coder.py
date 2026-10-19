@@ -281,7 +281,14 @@ def _is_dependency_mutation_command(command: str) -> bool:
     if program == "npm":
         return "install" in argv[1:] or "ci" in argv[1:]
     if program == "uv":
+        # Playwright browser downloads change the executable environment even
+        # though they do not edit pyproject.toml or uv.lock. Allow the test
+        # command that failed before the download to run again afterwards.
+        if "playwright" in argv and "install" in argv:
+            return True
         return any(action in argv[1:] for action in {"add", "remove", "sync", "lock"})
+    if program == "playwright":
+        return "install" in argv[1:]
     return False
 
 
@@ -365,9 +372,10 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
     git = GitTool(state["workdir"])
     client = graph._client("coder", state)
     current_model_id = str(getattr(getattr(client, "cfg", None), "id", ""))
-    fallback_configs = (
-        graph._fallback_models("coder", state, current_model_id) if current_model_id else []
-    )
+    # 显式选择模型只决定首选模型；余额不足或服务不可用时仍必须自动
+    # 切换到兼容备用模型，避免供应商状态把已经开始的任务直接打断。
+    # 这也保持了所有角色一致的故障恢复合同。
+    fallback_configs = graph._fallback_models("coder", state, current_model_id) if current_model_id else []
     failed_model_ids: set[str] = {current_model_id} if current_model_id else set()
     mcp_tools = graph._ensure_mcp_tools(state)
     mcp_prompt = graph._mcp_prompt(state)
@@ -417,6 +425,7 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
     repo = state.get("repo") or {}
     repo_files = list(repo.get("files") or [])
     current_files = repo_files
+    repair_paths: list[str] = []
     if state.get("repo") is not None:
         preview = "、".join(repo_files[:20]) or "空项目"
         observations.append(f"仓库读取节点已完成文件扫描：{preview}。不要调用 list_files，直接读取目标文件或开始写入。")
@@ -488,6 +497,12 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
         native_trace.complete(observations)
         native_mode = isinstance(client, LlmClient) and "tools" in getattr(client.cfg, "capabilities", []) and empty_steps < 2 and not native_fallback
         state = graph._apply_guidance(state, checkpoint=f"Coding 第 {step} 步规划前")
+        if graph._guidance_requests_stop(state):
+            coding_ok = True
+            coding_summary = "已收到用户明确的停止指导，保留当前文件并结束本轮。"
+            state["stop_requested"] = True
+            graph._emit(state, "coder", "done", coding_summary)
+            break
         task_brief = _task_brief(state)
         planned_guidance_revision = int(state.get("guidance_revision", 0))
         reads_forbidden = _guidance_forbids_reads(state)
@@ -582,6 +597,13 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
         messages = graph.model_store.redact(messages)
         usage_before = getattr(client, "last_usage", None)
         try:
+            messages, _ = graph._maybe_compact_messages(
+                state,
+                "coder",
+                messages,
+                client,
+                output_limit=coder_output_limit,
+            )
             output_limit = graph._check_model_budget(state, coder_output_limit)
             if native_mode:
                 native_specs = _native_coder_specs(mcp_tools, reads_forbidden, state.get("repo") is not None)
@@ -715,6 +737,12 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
             continue
         state = graph._apply_guidance(state, checkpoint=f"Coding 第 {step} 步模型返回后")
         if int(state.get("guidance_revision", 0)) != planned_guidance_revision:
+            if graph._guidance_requests_stop(state):
+                coding_ok = True
+                coding_summary = "已收到用户明确的停止指导，丢弃尚未执行的动作并结束本轮。"
+                state["stop_requested"] = True
+                graph._emit(state, "coder", "done", coding_summary)
+                break
             observations.append("模型生成动作期间收到新指导，已丢弃尚未执行的旧动作并重新规划。")
             continue
         parse_failures = 0
@@ -953,6 +981,21 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                     ),
                 }
             elif (
+                retry > 0
+                and repair_paths
+                and path
+                and tool in {"append_file", "replace_block", "replace_file", "write_file"}
+                and fs.safe(path).exists()
+                and path not in repair_paths
+            ):
+                observation = {
+                    "ok": False,
+                    "text": (
+                        f"修复轮禁止修改未出现在验证失败清单中的现有文件：{path}。"
+                        "请只处理失败清单涉及的文件，避免把无关文件重写为过时快照。"
+                    ),
+                }
+            elif (
                 tool == "write_file"
                 and path
                 and fs.safe(path).exists()
@@ -1080,6 +1123,10 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                     search_cache[signature] = observation
             if not observation.get("cached"):
                 seen_actions.add(signature)
+                # 超时通常表示外部进程尚未完成或首次启动较慢；把命令
+                # 记为不可重试会让 Agent 无法在环境修复后重新验收。
+                if tool == "run_command" and (observation.get("result") or {}).get("timed_out"):
+                    seen_actions.discard(signature)
             if observation.get("ok") and observation.get("content_available") is not False and tool == "read_file" and observation.get("exists") is not False:
                 read_cache[signature] = {**observation, "read": dict(observation.get("read") or {})}
                 if len(read_cache) > 24:
@@ -1280,6 +1327,7 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
         "retry": retry + 1,
         "coding_ok": coding_ok,
         "coding_summary": safe_summary,
+        "stop_requested": bool(state.get("stop_requested")),
         "coded_guidance_revision": int(state.get("guidance_revision", 0)),
         "error": "" if coding_ok else safe_summary,
     }

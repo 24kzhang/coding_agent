@@ -64,12 +64,8 @@ def final(graph: AgentGraph, state: AgentState) -> AgentState:
             {"path": (state.get("plan") or {}).get("path")},
         )
     graph.memory.append(state["workdir"], state["session_id"], "manager", "final", "result", summary, result)
-    ctx = state.get("context")
-    if ctx:
-        try:
-            config = graph.model_store.for_agent("manager", state.get("model_id"))
-            graph.memory.maybe_compress(state["workdir"], state["session_id"], config.ctx)
-        except KeyError:
-            pass
+    # 最终节点也只压缩 manager 自己的日志。旧的无 agent 参数入口会创建
+    # 整会话摘要，一旦与角色摘要并存，读取视图会优先旧摘要并掩盖角色隔离。
+    graph._compress_role_memory(state, "manager")
     graph._emit(state, "manager", "result", summary, data=result)
     return {**state, "result": result}

@@ -53,6 +53,7 @@ class AgentState(TypedDict, total=False):
     retry: int
     coding_ok: bool
     coding_summary: str
+    stop_requested: bool
     error: str
     final: str
     result: dict[str, Any]

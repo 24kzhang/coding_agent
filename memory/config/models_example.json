@@ -116,41 +116,41 @@
     }
   ],
   "agent_models": {
-    "manager": "DeepSeek-V4.1-Flash",
-    "planner": "DeepSeek-V4.1-Flash",
-    "coder": "qwen3.8-flash",
-    "verifier": "DeepSeek-V4.1-Flash",
-    "answer": "longcat-2.0",
-    "doc": "longcat-2.0",
-    "compact": "longcat-2.0"
+    "manager": "longcat",
+    "planner": "longcat",
+    "coder": "longcat",
+    "verifier": "longcat",
+    "answer": "longcat",
+    "doc": "longcat",
+    "compact": "longcat"
   },
   "agent_profiles": {
     "manager": {
-      "model_id": "DeepSeek-V4.1-Flash",
+      "model_id": "longcat",
       "effort": "medium"
     },
     "planner": {
-      "model_id": "DeepSeek-V4.1-Flash",
+      "model_id": "longcat",
       "effort": "high"
     },
     "coder": {
-      "model_id": "qwen3.8-flash",
+      "model_id": "longcat",
       "effort": "high"
     },
     "verifier": {
-      "model_id": "DeepSeek-V4.1-Flash",
+      "model_id": "longcat",
       "effort": "medium"
     },
     "answer": {
-      "model_id": "longcat-2.0",
+      "model_id": "longcat",
       "effort": "none"
     },
     "doc": {
-      "model_id": "longcat-2.0",
+      "model_id": "longcat",
       "effort": "none"
     },
     "compact": {
-      "model_id": "longcat-2.0",
+      "model_id": "longcat",
       "effort": "none"
     }
   }

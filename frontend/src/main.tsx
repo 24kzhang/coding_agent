@@ -675,6 +675,21 @@ function App() {
           const event = item.data as AgentEvent;
           setEvents((prev) => [...prev, event]);
           if (event.kind === "guidance") setNotice(event.msg);
+          if (event.kind === "memory") {
+            // 后端只在本轮某个角色第一次成功压缩时投影 chat_notice。
+            // 其余 memory 事件仍完整进入右下角事件流，但不再污染对话正文。
+            const chatNotice = event.data?.chat_notice as Record<string, unknown> | undefined;
+            const key = typeof chatNotice?.key === "string" ? chatNotice.key : "";
+            const content = typeof chatNotice?.content === "string" ? chatNotice.content : "";
+            if (key && content) {
+              setMessages((prev) => {
+                const messageId = `compression-${key}`;
+                if (prev.some((message) => message.id === messageId)) return prev;
+                return [...prev, { id: messageId, role: "agent", content }];
+              });
+              setNotice("上下文压缩已完成");
+            }
+          }
         } else if (item.type === "result") {
           const taskResult = item.data as TaskResult;
           setResult(taskResult);

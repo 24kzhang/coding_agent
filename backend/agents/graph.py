@@ -33,7 +33,7 @@ from backend.capabilities import McpClient, McpServerConfig
 from backend.clock import utc_stamp
 from backend.memory import MemoryStore
 from backend.repo_map import RepoMap
-from backend.tools import ContainerShellTool, FsTool, GitTool, ShellTool
+from backend.tools import ContainerShellError, ContainerShellTool, FsTool, GitTool, ShellTool
 from backend.tools.scope import command_scope, delivery_root, require_delivery_path, tool_path
 from backend.tools.specs import tool_specs
 from llm import LlmBalanceError, LlmClient, LlmError, ModelStore
@@ -57,11 +57,33 @@ MAX_MODEL_CALLS = _cost_limit("CODING_AGENT_MAX_MODEL_CALLS")
 MAX_UNCACHED_INPUT_TOKENS = _cost_limit("CODING_AGENT_MAX_UNCACHED_INPUT_TOKENS")
 MAX_OUTPUT_TOKENS = _cost_limit("CODING_AGENT_MAX_OUTPUT_TOKENS")
 MODEL_RECOVERY_ATTEMPTS = 12
+TRANSIENT_RETRY_ATTEMPTS = 2
+TRANSIENT_RETRY_DELAYS = (1.0, 2.0)
 MCP_MAX_ROUNDS = 4
+MODEL_MEMORY_AGENTS = {"manager", "planner", "coder", "verifier", "answer", "doc", "compact"}
+COMPACTION_TRIGGER_RATIO = 0.78
+COMPACTION_TARGET_RATIO = 0.34
+COMPACTION_KEEP_FIRST = 2
+COMPACTION_KEEP_RECENT = 4
+COMPACTION_SUMMARY_OUTPUT_RATIO = 0.16
+COMPACTION_MAX_MESSAGE_CHARS = 50_000
+COMPACTION_FALLBACK_MAX_CHARS = 6_000
 
 
 class RunBudgetError(RuntimeError):
     """模型调用达到运行级成本上限，必须停止当前运行。"""
+
+
+def _retryable_model_error(error: Exception) -> bool:
+    """识别可以在没有备用模型时短暂重试的服务故障。"""
+
+    if isinstance(error, LlmBalanceError):
+        return False
+    text = str(error).lower()
+    return any(marker in text for marker in (
+        "错误 429", "错误 500", "错误 502", "错误 503", "错误 504",
+        "响应超时", "调用失败", "连接失败", "connecttimeout", "readtimeout",
+    ))
 
 Emit = Callable[[AgentEvent], None]
 GuidanceSource = Callable[[], list[dict[str, str]]]
@@ -89,6 +111,12 @@ class AgentGraph:
         self.repo_map = RepoMap()
         self.event_id = 0
         self.unavailable_models: set[str] = set()
+        self.compaction_fallback_agents: set[str] = set()
+        # 一个 AgentGraph 对应一次运行。压缩可以在同一角色的多个模型
+        # 往返中重复发生，但聊天窗口只需要一次用户可见提示；完整细节
+        # 仍然保留在事件流和 Agent 原始日志中。
+        self.compression_run_id = uuid.uuid4().hex[:12]
+        self.compression_notice_agents: set[str] = set()
         self.json_mode_models: set[str] = set()
         self.shell_tool: ShellTool | ContainerShellTool | None = None
         self.graph = self._build()
@@ -110,6 +138,11 @@ class AgentGraph:
         required_mcps: list[str] | None = None,
     ) -> TaskResult:
         """运行一次用户任务，并返回最终 TaskResult。"""
+
+        # AgentGraph 通常只执行一次；重用实例时也必须把压缩提示边界
+        # 重新对齐到本轮，而不是把上一轮的角色状态带入当前会话。
+        self.compression_run_id = uuid.uuid4().hex[:12]
+        self.compression_notice_agents.clear()
 
         state: AgentState = {
             "session_id": session_id,
@@ -140,6 +173,7 @@ class AgentGraph:
             "retry": 0,
             "coding_ok": True,
             "coding_summary": "",
+            "stop_requested": False,
             "error": "",
             "tokens": 0,
             "model_calls": 0,
@@ -172,8 +206,22 @@ class AgentGraph:
             return self.shell_tool
         if state.get("container_shell"):
             tool = ContainerShellTool(state["workdir"])
-            tool.ensure_ready()
-            self.shell_tool = tool
+            try:
+                tool.ensure_ready()
+            except ContainerShellError as exc:
+                # 容器是可选执行后端；在 Docker Engine 未启动的开发机上，
+                # 继续使用受控的原生 Shell，避免真实任务在写入项目之前被
+                # 基础设施错误终止。事件流明确记录降级原因，便于审计。
+                self._emit(
+                    state,
+                    "manager",
+                    "shell",
+                    f"容器 Shell 不可用，已回退原生 Shell：{self._trim(str(exc), 220)}",
+                    data={"requested": "container", "selected": "native", "reason": str(exc)[:500]},
+                )
+                self.shell_tool = ShellTool(state["workdir"])
+            else:
+                self.shell_tool = tool
         else:
             self.shell_tool = ShellTool(state["workdir"])
         return self.shell_tool
@@ -213,6 +261,7 @@ class AgentGraph:
         """在 LangGraph 节点开始前应用运行中指导。"""
 
         guided_state = self._apply_guidance(state, checkpoint=f"{name} 节点开始前")
+        self._compress_role_memory(guided_state, name)
         task_id = uuid.uuid4().hex[:12]
         self.memory.append_task(
             guided_state["workdir"],
@@ -260,6 +309,638 @@ class AgentGraph:
         )
         return result
 
+    def _compress_role_memory(self, state: AgentState, agent: str) -> None:
+        """在角色开始工作前按其模型上下文窗口压缩独立记忆。"""
+
+        # Repo 没有独立模型配置，使用管理者的上下文窗口作为其日志预算；
+        # 压缩结果仍写入 agents/repo/sum.jsonl，不会和管理者日志混合。
+        context_agent = agent if agent in MODEL_MEMORY_AGENTS else "manager"
+        try:
+            config = self.model_store.for_agent(context_agent, state.get("model_id"))
+        except (KeyError, TypeError, ValueError):
+            # 单元测试或无模型的只读任务仍可以运行，无法解析模型时跳过自动压缩。
+            return
+        summary_model: dict[str, str] = {}
+
+        def summarize(records: list[dict[str, Any]], previous: str) -> str:
+            history = [
+                {
+                    "role": "user" if str(record.get("ag")) == "user" else "assistant",
+                    "content": (
+                        f"[{record.get('id')}] {record.get('ag')}/{record.get('tl')}/{record.get('k')}\n"
+                        f"{self.model_store.redact_text(str(record.get('out') or ''))}"
+                    ),
+                }
+                for record in records
+            ]
+            text, model_id = self._call_compaction_llm(
+                state,
+                agent,
+                history,
+                previous,
+                int(config.ctx),
+                output_limit=min(int(config.max_output_tokens), 2_048),
+            )
+            summary_model["id"] = model_id
+            return text
+
+        try:
+            result = self.memory.maybe_compress(
+                state["workdir"],
+                state["session_id"],
+                int(config.ctx),
+                agent=agent,
+                summarize=summarize,
+            )
+        except LlmError as exc:
+            # 记忆压缩是运行中的辅助路径；摘要模型暂不可用时保留原始日志，
+            # 不伪造一个看似来自模型的摘要，也不让普通任务因此直接失败。
+            self._emit(
+                state,
+                "compact",
+                "memory_error",
+                f"{agent} 记忆达到压缩阈值，但摘要模型暂不可用，保留原始记忆继续执行：{self._trim(str(exc), 180)}",
+                data={"reason": "compaction_model_unavailable"},
+            )
+            # 这是仅用于服务降级和离线单元测试的最后一道保险；真实运行的
+            # 首选路径始终是上面的 LLM 摘要，结果会明确标记为 heuristic。
+            result = self.memory.maybe_compress(
+                state["workdir"],
+                state["session_id"],
+                int(config.ctx),
+                agent=agent,
+            )
+            if result:
+                result["fallback_reason"] = "compaction_model_unavailable"
+                self._emit(
+                    state,
+                    agent,
+                    "memory",
+                    f"{agent} 摘要模型不可用，已使用带来源标记的紧急规则压缩保留原始日志",
+                    data={"compression": result, "context_agent": context_agent},
+                )
+            return
+        if result:
+            if summary_model.get("id"):
+                result["summary_model"] = summary_model["id"]
+            self._emit(
+                state,
+                agent,
+                "memory",
+                f"已按 {context_agent} 的 {config.ctx} token 上下文窗口压缩 {agent} 记忆",
+                data={"compression": result, "context_agent": context_agent},
+            )
+
+    @staticmethod
+    def _message_text(message: dict[str, Any]) -> str:
+        """把普通或多模态消息转换成摘要模型可读的文本。"""
+
+        content = message.get("content", "")
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    parts.append(str(item))
+                    continue
+                kind = str(item.get("type") or "")
+                if kind in {"text", "input_text"}:
+                    parts.append(str(item.get("text") or ""))
+                elif kind in {"image", "input_image", "image_url"}:
+                    parts.append("[图片附件]")
+            content = "\n".join(parts)
+        text = str(content or "")
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            text += "\n工具调用：" + json.dumps(tool_calls, ensure_ascii=False)
+        return text
+
+    def _estimate_messages_tokens(self, messages: list[dict[str, Any]]) -> int:
+        """使用统一的保守估算计算当前模型消息量。"""
+
+        return sum(
+            LlmClient.estimate_tokens(self._message_text(message)) + 8
+            for message in messages
+        )
+
+    def _compaction_history_text(self, messages: list[dict[str, Any]]) -> str:
+        """限制送入摘要模型的单条消息和总长度，保留首尾证据。"""
+
+        chunks: list[str] = []
+        for index, message in enumerate(messages, start=1):
+            text = self._message_text(message)
+            if len(text) > COMPACTION_MAX_MESSAGE_CHARS:
+                half = COMPACTION_MAX_MESSAGE_CHARS // 2
+                text = text[:half] + "\n...[中间内容已截断]...\n" + text[-half:]
+            chunks.append(f"[{index}] {message.get('role', 'user').upper()}\n{text}")
+        return "\n\n".join(chunks)
+
+    def _heuristic_compaction_summary(
+        self,
+        agent: str,
+        history: list[dict[str, Any]],
+        previous_summary: str,
+        context_tokens: int,
+    ) -> str:
+        """摘要模型失败时生成有边界的增量摘要，避免下一轮反复压缩同一批消息。"""
+
+        lines = [
+            f"角色：{agent}；模型上下文窗口：{context_tokens} token。",
+            "摘要模型本轮不可用，以下内容由 harness 按消息首尾保留生成；原始日志仍完整保存。",
+        ]
+        if previous_summary.strip():
+            lines.append("上一次摘要：\n" + self._trim(previous_summary.strip(), 1_800))
+        if history:
+            selected = history[:2] + (history[-4:] if len(history) > 2 else [])
+            lines.append("本轮折叠的关键消息：")
+            seen: set[int] = set()
+            for index, message in enumerate(selected, start=1):
+                identity = id(message)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                text = self._trim(self._message_text(message), 700)
+                lines.append(f"- {message.get('role', 'user')}: {text}")
+        return self._trim("\n".join(lines), COMPACTION_FALLBACK_MAX_CHARS)
+
+    def _call_compaction_llm(
+        self,
+        state: AgentState,
+        agent: str,
+        history: list[dict[str, Any]],
+        previous_summary: str,
+        context_tokens: int,
+        *,
+        output_limit: int | None = None,
+    ) -> tuple[str, str]:
+        """调用独立摘要模型；返回摘要正文和实际使用的模型 id。"""
+
+        history_text = self._compaction_history_text(history)
+        summary_prompt = (
+            "你是软件工程 Agent 的上下文压缩器。你不会执行工具，也不会提出新方案。"
+            "请把旧历史压缩成一份可以交给下一轮 Agent 继续工作的事实摘要。\n\n"
+            "必须保留以下字段，并只输出摘要正文：\n"
+            "USER_CONTEXT：用户目标、约束和澄清；\n"
+            "TASK_TRACKING：任务编号、阶段和状态；\n"
+            "COMPLETED：已经完成的工作与证据；\n"
+            "PENDING：仍待完成的工作；\n"
+            "CURRENT_STATE：当前关键变量和运行状态；\n"
+            "CODE_STATE：文件路径、接口、数据结构和当前实现；\n"
+            "TESTS：执行过的测试、命令、失败信息和通过证据；\n"
+            "CHANGES：已修改的文件和修改目的；\n"
+            "DEPS：依赖、外部服务和配置；\n"
+            "VERSION_CONTROL_STATUS：分支、未提交修改和提交状态。\n\n"
+            "摘要正文最多 800 个中文字符，优先保留当前失败、下一步和已验证证据；达到上限前必须结束，"
+            "不要输出工具调用、分析过程、引言或重复内容。\n"
+            "不要重复已经在旧摘要中确认、且本轮历史没有新变化的内容。"
+            "如果旧历史中没有某项，写‘暂无可靠证据’，不要猜测。"
+        )
+        previous = self.model_store.redact_text(previous_summary.strip()) or "暂无旧摘要。"
+        user_prompt = (
+            f"当前角色：{agent}\n"
+            f"被管理的模型上下文窗口：{context_tokens} token\n\n"
+            f"上一次摘要：\n{previous}\n\n"
+            f"本次需要压缩的旧历史：\n{history_text}"
+        )
+        messages = [
+            {"role": "system", "content": summary_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        try:
+            primary = self.model_store.for_agent("compact")
+        except (KeyError, TypeError, ValueError):
+            primary = None
+        candidates: list[ModelConfig] = []
+        if primary is not None:
+            candidates.append(primary)
+            candidates.extend(self.model_store.fallbacks(primary.id))
+        if not candidates:
+            current = self.model_store.for_agent(agent, state.get("model_id"))
+            candidates = [current]
+        # 只有一个模型时，短暂故障不能把它永久排除；否则后续节点会把
+        # “没有摘要模型”误判为业务模型的格式错误。下一次调用仍会经过
+        # 客户端自身的 HTTP 重试和本层的有限退避。
+        if candidates and not any(cfg.id not in self.unavailable_models for cfg in candidates):
+            self.unavailable_models.difference_update(cfg.id for cfg in candidates)
+        last_error: LlmError | None = None
+        attempted: set[str] = set()
+        transient_retries = 0
+        for cfg in candidates:
+            if cfg.id in attempted or cfg.id in self.unavailable_models:
+                continue
+            attempted.add(cfg.id)
+            client = LlmClient(cfg)
+            client.default_effort = self.model_store.effort_for_agent("compact", model=cfg)
+            limit = output_limit or min(int(cfg.max_output_tokens), 2_048)
+            limit = max(256, min(limit, int(cfg.max_output_tokens)))
+            try:
+                request_limit = self._check_model_budget(state, limit)
+                text = client.chat(
+                    messages,
+                    temperature=0.1,
+                    max_tokens=request_limit,
+                    effort=client.default_effort,
+                ).strip()
+                self._add_tokens(
+                    state,
+                    client.last_usage,
+                    agent="compact",
+                    model_id=cfg.id,
+                    effort=str(client.default_effort),
+                )
+                if not text:
+                    raise LlmError("摘要模型返回空正文")
+                return self.model_store.redact_text(text), cfg.id
+            except LlmError as exc:
+                last_error = exc
+                usage = getattr(client, "last_usage", None)
+                if usage is not None and getattr(usage, "total", 0):
+                    try:
+                        self._add_tokens(
+                            state,
+                            usage,
+                            agent="compact",
+                            model_id=cfg.id,
+                            effort=str(client.default_effort),
+                            failed=True,
+                        )
+                    except RunBudgetError:
+                        raise
+                if unavailable_error(exc):
+                    if _retryable_model_error(exc) and transient_retries < TRANSIENT_RETRY_ATTEMPTS:
+                        delay = TRANSIENT_RETRY_DELAYS[transient_retries]
+                        transient_retries += 1
+                        attempted.discard(cfg.id)
+                        self.unavailable_models.discard(cfg.id)
+                        candidates.append(cfg)
+                        self._emit(
+                            state,
+                            "compact",
+                            "model",
+                            f"记忆摘要模型暂时不可用，{delay:g} 秒后重试当前 LongCat 请求",
+                            data={"reason": "transient_retry", "attempt": transient_retries, "model_id": cfg.id},
+                        )
+                        time.sleep(delay)
+                    else:
+                        self.unavailable_models.add(cfg.id)
+                        self._emit(
+                            state,
+                            "compact",
+                            "model",
+                            f"记忆摘要模型 {cfg.id} 不可用，切换备用模型继续压缩",
+                            data={"reason": "compaction_failover", "model_id": cfg.id},
+                        )
+                    continue
+                # 余额、认证和接口不可用可以换模；格式或上下文错误应立即
+                # 返回，让调用方保留原始消息而不是反复烧请求。
+                raise
+        raise last_error or LlmError("没有可用的记忆摘要模型")
+
+    def _fit_context_messages(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        *,
+        mandatory_count: int,
+    ) -> list[dict[str, Any]]:
+        """把摘要和最近窗口压到硬上限，避免超大工具结果再次撑爆请求。"""
+
+        if self._estimate_messages_tokens(messages) <= max_tokens:
+            return messages
+        mandatory_count = min(max(1, mandatory_count), len(messages))
+
+        def clipped_message(message: dict[str, Any], allowed_tokens: int) -> dict[str, Any]:
+            """按剩余预算裁剪任何消息，包括必须保留的首部消息。"""
+
+            clone = dict(message)
+            text = self._message_text(message)
+            allowed_chars = max(240, int(max(256, allowed_tokens) * 1.25))
+            if len(text) <= allowed_chars:
+                return clone
+            half = max(120, allowed_chars // 2)
+            clipped = text[:half] + "\n...[消息已按上下文上限裁剪]...\n" + text[-half:]
+            original_content = message.get("content")
+            if isinstance(original_content, list):
+                image_parts = [
+                    item for item in original_content
+                    if isinstance(item, dict)
+                    and str(item.get("type") or "") in {"image", "input_image", "image_url"}
+                ]
+                clone["content"] = [{"type": "input_text", "text": clipped}, *image_parts]
+            else:
+                clone["content"] = clipped
+            # A tool_calls field can be much larger than its text projection;
+            # once the call is represented in the clipped text it must not be
+            # counted a second time by the request serializer.
+            clone.pop("tool_calls", None)
+            return clone
+
+        result: list[dict[str, Any]] = []
+        remaining = max(256, int(max_tokens))
+        for item in messages[:mandatory_count]:
+            clone = clipped_message(item, remaining)
+            cost = self._estimate_messages_tokens([clone])
+            if cost > remaining:
+                clone = clipped_message(item, max(256, remaining // 2))
+                cost = self._estimate_messages_tokens([clone])
+            if cost <= remaining or not result:
+                result.append(clone)
+                remaining = max(256, remaining - min(cost, remaining))
+        recent: list[dict[str, Any]] = []
+        for message in reversed(messages[mandatory_count:]):
+            if remaining <= 256:
+                break
+            text = self._message_text(message)
+            # 中文消息约 1.6 字符/token；给固定 JSON/消息开销留出余量。
+            allowed_chars = max(240, int(remaining * 1.25))
+            clone = dict(message)
+            if len(text) > allowed_chars:
+                half = max(200, allowed_chars // 2)
+                summary_marker = "[Context Summary"
+                if summary_marker in text:
+                    before, after = text.split(summary_marker, 1)
+                    summary_budget = max(240, allowed_chars // 2)
+                    clipped = (
+                        before[: max(120, (allowed_chars - summary_budget) // 2)]
+                        + "\n...[最近工具结果已按上下文上限裁剪]...\n"
+                        + summary_marker
+                        + after[:summary_budget]
+                    )
+                else:
+                    clipped = text[:half] + "\n...[最近工具结果已按上下文上限裁剪]...\n" + text[-half:]
+                original_content = message.get("content")
+                if isinstance(original_content, list):
+                    image_parts = [
+                        item for item in original_content
+                        if isinstance(item, dict) and str(item.get("type") or "") in {"image", "input_image", "image_url"}
+                    ]
+                    clone["content"] = [{"type": "input_text", "text": clipped}, *image_parts]
+                else:
+                    clone["content"] = clipped
+            cost = self._estimate_messages_tokens([clone])
+            if cost > remaining:
+                continue
+            recent.insert(0, clone)
+            remaining -= cost
+        bounded = result + recent
+        # A sliding window can retain a tool result while dropping the
+        # assistant message that declared its tool call. Providers such as
+        # LongCat reject that orphaned tool_call_id; remove only the orphaned
+        # result and keep the rest of the bounded context intact.
+        declared: set[str] = set()
+        sanitized: list[dict[str, Any]] = []
+        for message in bounded:
+            role = str(message.get("role") or "")
+            if role == "assistant":
+                for call in message.get("tool_calls") or []:
+                    if isinstance(call, dict) and call.get("id"):
+                        declared.add(str(call["id"]))
+                sanitized.append(message)
+            elif role == "tool":
+                call_id = str(message.get("tool_call_id") or "")
+                if call_id and call_id not in declared:
+                    continue
+                sanitized.append(message)
+            else:
+                sanitized.append(message)
+        return sanitized
+
+    def _maybe_compact_messages(
+        self,
+        state: AgentState,
+        agent: str,
+        messages: list[dict[str, Any]],
+        client: object,
+        *,
+        output_limit: int | None = None,
+        depth: int = 0,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """在真实模型调用前按 ctx 压缩当前角色的消息数组。"""
+
+        cfg = getattr(client, "cfg", None)
+        context_tokens = int(getattr(cfg, "ctx", 0) or 0)
+        if context_tokens < 1_024:
+            return messages, None
+        estimated = self._estimate_messages_tokens(messages)
+        trigger = max(1, int(context_tokens * COMPACTION_TRIGGER_RATIO))
+        if estimated <= trigger:
+            return messages, None
+        first_count = min(COMPACTION_KEEP_FIRST, max(1, len(messages) - 1))
+        target = max(256, int(context_tokens * COMPACTION_TARGET_RATIO))
+        single_oversized_message = len(messages) <= COMPACTION_KEEP_FIRST + 1
+        if single_oversized_message:
+            # 真实节点常把 ContextPackage 序列化为一条 user 消息。不能因为
+            # 消息条数少就跳过压缩，否则 preflight 会把超大的单条请求直接
+            # 送进模型。按 OpenHands 的 keep_first 思路保留首部和尾部，
+            # 只让摘要模型处理中间旧内容，同时保留图片附件元数据。
+            source = messages[-1]
+            source_text = self._message_text(source)
+            preserve_chars = max(2_000, min(6_000, len(source_text) // 4))
+            if len(source_text) <= preserve_chars * 2:
+                return messages, None
+            prefix = source_text[:preserve_chars]
+            suffix = source_text[-preserve_chars:]
+            history = [{"role": str(source.get("role") or "user"), "content": source_text[preserve_chars:-preserve_chars]}]
+            tail_start = len(messages)
+            kept_recent = 1
+        else:
+            tail_start = len(messages)
+            tail_tokens = 0
+            for index in range(len(messages) - 1, first_count - 1, -1):
+                tail_tokens += LlmClient.estimate_tokens(self._message_text(messages[index])) + 8
+                tail_start = index
+                if tail_tokens >= target:
+                    break
+            while tail_start > first_count and messages[tail_start].get("role") == "tool":
+                tail_start -= 1
+            if tail_start <= first_count:
+                return messages, None
+            history = messages[first_count:tail_start]
+            if not history:
+                return messages, None
+            prefix = suffix = ""
+            kept_recent = len(messages) - tail_start
+        previous_record = self.memory.latest_agent_summary(
+            state["workdir"], state["session_id"], agent
+        )
+        previous_summary = str(previous_record.get("out") or "") if previous_record else ""
+        # Provider limits include protocol/system overhead that is not visible
+        # to the local estimator. Keep a safety reserve so a failed condenser
+        # can still send a bounded request to the working model.
+        output_budget = min(max(int(output_limit or 2_048), 256), max(256, context_tokens // 2))
+        hard_limit = max(1_024, context_tokens - output_budget - 4_096)
+        try:
+            if agent in self.compaction_fallback_agents:
+                raise LlmError("本轮已启用规则摘要，避免重复请求失败的摘要模型")
+            summary, summary_model = self._call_compaction_llm(
+                state,
+                agent,
+                history,
+                previous_summary,
+                context_tokens,
+                # LangMem/OpenHands bound the summary separately from the
+                # enclosing model response. A large planner budget must not
+                # turn the condenser into another long-running generation.
+                output_limit=min(int(output_limit or 2_048), 2_048),
+            )
+        except LlmError as exc:
+            # 压缩是上下文优化，不应把一次摘要服务故障升级成业务任务失败。
+            # 保留原消息交给实际模型；原始 Agent 日志也不会被删除或改写。
+            fallback_summary = self._heuristic_compaction_summary(
+                agent,
+                history,
+                previous_summary,
+                context_tokens,
+            )
+            fallback_cutoff = self.memory.latest_agent_record_id(
+                state["workdir"], state["session_id"], agent
+            )
+            fallback_record = None
+            try:
+                # 将失败批次也记录为规则摘要。这样下一轮使用最近摘要并进入
+                # 滑动窗口，不会因同一批历史反复调用已经失效的摘要接口。
+                fallback_record = self.memory.write_agent_summary(
+                    state["workdir"],
+                    state["session_id"],
+                    agent,
+                    fallback_summary,
+                    cutoff=fallback_cutoff,
+                    context_tokens=context_tokens,
+                    metadata={
+                        "summary_source": "heuristic",
+                        "summary_model": "",
+                        "message_count": len(history),
+                        "original_tokens": estimated,
+                        "trigger_tokens": trigger,
+                        "target_tokens": target,
+                        "fallback_reason": self._trim(str(exc), 240),
+                    },
+                )
+            except (OSError, TypeError, ValueError):
+                # 摘要写入失败仍不能阻断当前任务；下一段硬上限视图继续生效。
+                fallback_record = None
+            self.compaction_fallback_agents.add(agent)
+            self._emit(
+                state,
+                agent,
+                "memory",
+                f"上下文摘要暂时不可用，已使用规则摘要并保留 {len(history)} 条原消息：{self._trim(str(exc), 180)}",
+                data={
+                    "compression": {
+                        "agent": agent,
+                        "summary_source": "heuristic" if fallback_record else "unavailable",
+                        "summary_model": "",
+                        "summary_id": (fallback_record or {}).get("id"),
+                        "message_count": len(history),
+                    }
+                },
+            )
+            # 不把未压缩的超大消息继续交给业务模型；原始日志仍完整保留，
+            # 当前请求改用首部与最近窗口的硬上限视图继续执行。
+            bounded = self._fit_context_messages(
+                messages,
+                hard_limit,
+                mandatory_count=first_count,
+            )
+            self._emit(
+                state,
+                agent,
+                "memory",
+                f"{agent} 摘要不可用，已按 {hard_limit} token 安全上限裁剪当前上下文",
+                data={
+                    "compression": {
+                        "agent": agent,
+                        "summary_source": "heuristic" if fallback_record else "unavailable",
+                        "summary_model": "",
+                        "summary_id": (fallback_record or {}).get("id"),
+                        "compacted_tokens": self._estimate_messages_tokens(bounded),
+                        "hard_limit": hard_limit,
+                    }
+                },
+            )
+            return bounded, None
+        cutoff = self.memory.latest_agent_record_id(
+            state["workdir"], state["session_id"], agent
+        )
+        record = self.memory.write_agent_summary(
+            state["workdir"],
+            state["session_id"],
+            agent,
+            summary,
+            cutoff=cutoff,
+            context_tokens=context_tokens,
+            metadata={
+                "summary_source": "llm",
+                "summary_model": summary_model,
+                "message_count": len(history),
+                "original_tokens": estimated,
+                "trigger_tokens": trigger,
+                "target_tokens": target,
+                "kept_first": first_count,
+                "kept_recent": len(messages) - tail_start,
+                "message_cutoff": tail_start,
+            },
+        )
+        summary_message = {
+            "role": "user",
+            "content": f"[Context Summary — {agent}]\n{summary}",
+        }
+        if single_oversized_message:
+            source = messages[-1]
+            replacement = dict(source)
+            combined = f"{prefix}\n\n[Context Summary — {agent}]\n{summary}\n\n{suffix}"
+            original_content = source.get("content")
+            if isinstance(original_content, list):
+                # 保留图片输入；文本部分替换为首部、LLM 摘要和最近尾部。
+                image_parts = [
+                    item for item in original_content
+                    if isinstance(item, dict) and str(item.get("type") or "") in {"image", "input_image", "image_url"}
+                ]
+                replacement["content"] = [{"type": "input_text", "text": combined}, *image_parts]
+            else:
+                replacement["content"] = combined
+            compacted = messages[:-1] + [replacement]
+        else:
+            compacted = messages[:first_count] + [summary_message] + messages[tail_start:]
+        # Summary output and recent tool messages are both bounded independently.
+        # This final fit mirrors a condenser's hard max_size guarantee rather
+        # than trusting a character-based tail estimate.
+        compacted = self._fit_context_messages(
+            compacted,
+            hard_limit,
+            mandatory_count=(first_count + 1 if not single_oversized_message else first_count),
+        )
+        detail = {
+            "agent": agent,
+            "summary_model": summary_model,
+            "summary_id": record["id"],
+            "original_tokens": estimated,
+            "compacted_tokens": self._estimate_messages_tokens(compacted),
+            "trigger_tokens": trigger,
+            "target_tokens": target,
+            "summarized_messages": len(history),
+            "kept_first": first_count,
+            "kept_recent": kept_recent,
+            "strategy": "running_summary_sliding_window",
+            "hard_limit": hard_limit,
+        }
+        self._emit(
+            state,
+            agent,
+            "memory",
+            f"{agent} 上下文达到 {estimated}/{context_tokens} token，已由 {summary_model} 生成摘要并保留最近 {kept_recent} 条消息",
+            data={"compression": detail},
+        )
+        if depth < 1 and detail["compacted_tokens"] > trigger and len(compacted) > first_count + 1:
+            return self._maybe_compact_messages(
+                state,
+                agent,
+                compacted,
+                client,
+                output_limit=output_limit,
+                depth=depth + 1,
+            )
+        return compacted, detail
+
     def _build(self) -> Any:
         """构建 LangGraph 节点和条件路由。"""
 
@@ -297,7 +978,11 @@ class AgentGraph:
             },
         )
         graph.add_edge("answer", "final")
-        graph.add_edge("coder", "verifier")
+        graph.add_conditional_edges(
+            "coder",
+            self.route_after_coder,
+            {"verifier": "verifier", "final": "final"},
+        )
         graph.add_conditional_edges(
             "verifier",
             self.route_after_verifier,
@@ -314,6 +999,11 @@ class AgentGraph:
     def route_after_manager(self, state: AgentState) -> str:
         """返回 manager 后的下一跳节点。"""
         return state.get("route", "repo")
+
+    def route_after_coder(self, state: AgentState) -> str:
+        """Coder 收到明确停止指导后直接结束，避免旧失败清单触发二次改写。"""
+
+        return "final" if state.get("stop_requested") else "verifier"
 
     def route_after_planner(self, state: AgentState) -> str:
         """返回 planner 后的下一跳，只允许 repo 或 final。"""
@@ -1449,9 +2139,17 @@ class AgentGraph:
         recovered_limit = False
         recovered_json = False
         failed_models: set[str] = set()
+        transient_retries = 0
         mcp_rounds = 0
         default_limit = 12_000 if agent == "planner" else 6_000
         for _step in range(MODEL_RECOVERY_ATTEMPTS):
+            conversation, _ = self._maybe_compact_messages(
+                state,
+                agent,
+                conversation,
+                client,
+                output_limit=int(kwargs.get("max_tokens") or default_limit),
+            )
             limit = self._check_model_budget(state, int(kwargs.get("max_tokens") or default_limit))
             call_kwargs = {**kwargs, "max_tokens": limit} if isinstance(client, LlmClient) else kwargs
             if isinstance(client, LlmClient) and "tools" in getattr(client.cfg, "capabilities", []):
@@ -1504,6 +2202,19 @@ class AgentGraph:
                         client.default_effort = self.model_store.effort_for_agent(agent, state.get("effort"), model=next_cfg)
                         recovered_limit = recovered_json = False
                         self._emit(state, agent, "model", f"结构化节点当前模型不可用，切换到 {next_cfg.id} 继续原合同", data={"reason": "json_failover" if invalid_json else "transient_failover"})
+                        continue
+                    if _retryable_model_error(exc) and transient_retries < TRANSIENT_RETRY_ATTEMPTS:
+                        delay = TRANSIENT_RETRY_DELAYS[transient_retries]
+                        transient_retries += 1
+                        self._emit(
+                            state,
+                            agent,
+                            "model",
+                            f"结构化节点暂时不可用，{delay:g} 秒后重试当前 LongCat 请求",
+                            data={"reason": "transient_retry", "attempt": transient_retries},
+                        )
+                        time.sleep(delay)
+                        self.unavailable_models.discard(client.cfg.id)
                         continue
                 raise
             self._add_tokens(state, client.last_usage, agent=agent, model_id=str(getattr(getattr(client, "cfg", None), "id", "")), effort=str(getattr(client, "default_effort", "")))
@@ -1564,8 +2275,16 @@ class AgentGraph:
         seen: set[str] = set()
         recovered_limit = False
         failed_models: set[str] = set()
+        transient_retries = 0
         mcp_rounds = 0
         for _step in range(MODEL_RECOVERY_ATTEMPTS):
+            conversation, _ = self._maybe_compact_messages(
+                state,
+                agent,
+                conversation,
+                client,
+                output_limit=int(kwargs.get("max_tokens") or 4_000),
+            )
             limit = self._check_model_budget(state, int(kwargs.get("max_tokens") or 4_000))
             call_kwargs = {**kwargs, "max_tokens": limit} if isinstance(client, LlmClient) else kwargs
             usage_before = getattr(client, "last_usage", None)
@@ -1585,6 +2304,19 @@ class AgentGraph:
                         client.default_effort = self.model_store.effort_for_agent(agent, state.get("effort"), model=next_cfg)
                         recovered_limit = False
                         self._emit(state, agent, "model", f"文本节点服务不可用，切换到 {next_cfg.id} 继续原合同", data={"reason": "unavailable_failover"})
+                        continue
+                    if _retryable_model_error(exc) and transient_retries < TRANSIENT_RETRY_ATTEMPTS:
+                        delay = TRANSIENT_RETRY_DELAYS[transient_retries]
+                        transient_retries += 1
+                        self._emit(
+                            state,
+                            agent,
+                            "model",
+                            f"文本节点暂时不可用，{delay:g} 秒后重试当前 LongCat 请求",
+                            data={"reason": "transient_retry", "attempt": transient_retries},
+                        )
+                        time.sleep(delay)
+                        self.unavailable_models.discard(client.cfg.id)
                         continue
                 if isinstance(exc, LlmOutputLimitError) and isinstance(client, LlmClient) and not recovered_limit:
                     recovered_limit = True
@@ -1885,6 +2617,24 @@ class AgentGraph:
             > int(state.get("coded_guidance_revision", 0))
         )
 
+    def _guidance_requests_stop(self, state: AgentState) -> bool:
+        """识别“结束本轮”的明确指导，区分“停止读取但继续写入”。"""
+
+        guidance = [str(item).strip() for item in (state.get("guidance") or []) if str(item).strip()]
+        if not guidance:
+            return False
+        latest = guidance[-1]
+        stop_markers = (
+            "立即停止当前 coding 运行",
+            "立即停止当前运行",
+            "停止当前 coding",
+            "停止当前运行",
+            "立即结束本轮",
+            "直接结束本轮",
+            "不要再调用任何工具",
+        )
+        return any(marker.lower() in latest.lower() for marker in stop_markers)
+
     def _fallback_doc(self, state: AgentState) -> dict[str, str]:
         """模型文档生成失败时使用的基础 README 内容。"""
         files = "\n".join(f"- `{file}`" for file in state.get("changes", [])) or "- 暂无文件变更"
@@ -1915,6 +2665,10 @@ class AgentGraph:
 
         safe_msg = self.model_store.redact_text(msg)
         safe_data = self.model_store.redact(data or {})
+        notice = self._prepare_memory_notice(agent, kind, safe_data)
+        if notice:
+            safe_data = dict(safe_data)
+            safe_data["chat_notice"] = notice
         self.event_id += 1
         event = AgentEvent(
             id=self.event_id,
@@ -1934,8 +2688,76 @@ class AgentGraph:
             self._trim(safe_msg, 3000),
             {"tokens": tokens, "data": safe_data, "event_ts": event.ts, **({"usage": safe_data} if kind == "usage" else {})},
         )
+        if notice:
+            self._append_memory_notice(state, agent, notice, event.id)
         if self.emit_cb:
             self.emit_cb(event)
+
+    def _prepare_memory_notice(
+        self,
+        agent: str,
+        kind: str,
+        data: dict[str, Any],
+    ) -> dict[str, str] | None:
+        """为本轮每个角色准备至多一条聊天窗口提示。"""
+
+        if kind != "memory" or agent in self.compression_notice_agents:
+            return None
+        compression = data.get("compression")
+        if not isinstance(compression, dict):
+            return None
+        source = str(compression.get("summary_source") or "").strip().lower()
+        # ``unavailable`` 表示没有发生压缩，不能向用户报告成功。
+        if source == "unavailable":
+            return None
+        summary_model = str(compression.get("summary_model") or "").strip()
+        if source == "heuristic":
+            detail = "摘要模型暂不可用，已使用带来源标记的规则兜底"
+        else:
+            detail = f"已由 {summary_model or '摘要模型'} 生成记忆摘要"
+        notice = (
+            f"上下文压缩已完成：{agent} 的旧记忆{detail}，"
+            "保留了关键上下文；原始 Agent 日志仍可在历史记录中恢复。"
+        )
+        self.compression_notice_agents.add(agent)
+        return {
+            "key": f"{self.compression_run_id}:{agent}",
+            "content": notice,
+            "agent": agent,
+            "summary_source": source or "llm",
+            "summary_model": summary_model,
+        }
+
+    def _append_memory_notice(
+        self,
+        state: AgentState,
+        agent: str,
+        notice: dict[str, str],
+        event_id: int,
+    ) -> None:
+        """把本轮首次成功压缩转成可恢复的会话窗口提示。"""
+
+        try:
+            self.memory.append(
+                state["workdir"],
+                state["session_id"],
+                "manager",
+                "memory_notice",
+                "message",
+                notice["content"],
+                {
+                    "source": "context_compaction",
+                    "notice_key": notice["key"],
+                    "run_id": self.compression_run_id,
+                    "event_id": event_id,
+                    "agent": agent,
+                    "summary_source": notice["summary_source"],
+                    "summary_model": notice["summary_model"],
+                },
+            )
+        except (OSError, TypeError, ValueError):
+            # 提示是辅助展示，不能因为历史写入异常阻断已经完成的任务。
+            return
 
     def _apply_guidance(self, state: AgentState, *, checkpoint: str) -> AgentState:
         """在安全检查点取出指导并更新当前上下文。"""

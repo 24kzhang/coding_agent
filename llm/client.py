@@ -729,6 +729,11 @@ class LlmClient:
             return {}
         style = self.cfg.reasoning_style
         if style == "none":
+            # LongCat 在未显式关闭 Thinking 时会默认进入思考模式；该模式
+            # 与强制 tool_choice 不兼容，还可能吞掉整个结构化输出预算。
+            # 明确发送 disabled 只改变 LongCat 的供应商协议，不影响其他模型。
+            if "longcat" in self.cfg.model.lower():
+                return {"thinking": {"type": "disabled"}}
             return {}
         if style == "effort":
             return {"reasoning_effort": chosen}
@@ -922,7 +927,26 @@ class LlmClient:
                     "parameters": {"type": "object", "properties": {"result": {"type": "object", "additionalProperties": True}},
                                    "required": ["result"], "additionalProperties": False}}
             instruction = {"role": "system", "content": "本次只调用 return_json，把原始要求的完整对象放进 result 参数；不要输出 JSON 正文或解释，不改变原始字段合同。"}
-            result = self.chat_tools([*messages, instruction], [spec], max_tokens=max_tokens, force_tool="return_json", temperature=temperature)
+            try:
+                result = self.chat_tools([*messages, instruction], [spec], max_tokens=max_tokens, force_tool="return_json", temperature=temperature)
+            except LlmError as exc:
+                # LongCat 的 Thinking 模式拒绝强制 tool_choice 时，保留同一
+                # 请求合同，改用普通 JSON 文本协议。其他工具错误继续上抛，
+                # 避免把真正的结构化响应缺陷伪装成成功。
+                error_text = str(exc).lower()
+                if "thinking mode does not support this tool_choice" not in error_text:
+                    raise
+                text_instruction = {
+                    "role": "system",
+                    "content": "工具调用不可用，请直接输出原始要求的完整 JSON 对象，不要输出 Markdown、解释或额外字段。",
+                }
+                return self.chat_json(
+                    [*messages, text_instruction],
+                    temperature=temperature,
+                    plain_text=True,
+                    max_tokens=max_tokens,
+                    structured_tools=False,
+                )
             actions = result.get("actions") or []
             if not actions:
                 text = str(result.get("summary") or "").strip()
