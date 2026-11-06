@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
@@ -44,6 +45,19 @@ def wait_for_port(port: int, timeout: float = 20.0) -> bool:
     return False
 
 
+def mcp_needs_install(directory: Path) -> bool:
+    """检查每个已声明服务的安装情况，兼容已有依赖目录时新增 MCP。"""
+
+    manifest = directory / "package.json"
+    if not manifest.is_file():
+        return False
+    dependencies = json.loads(manifest.read_text(encoding="utf-8")).get("dependencies", {})
+    return any(
+        not (directory / "node_modules" / name / "package.json").is_file()
+        for name in dependencies
+    )
+
+
 def main() -> None:
     """本地开发启动入口，同时启动 FastAPI 后端和 Vite 前端。"""
 
@@ -63,7 +77,7 @@ def main() -> None:
     if not (frontend_dir / "node_modules").exists():
         subprocess.check_call([npm, "install"], cwd=frontend_dir, env=env)
     mcp_dir = ROOT / "MCP"
-    if (mcp_dir / "package.json").exists() and not (mcp_dir / "node_modules").exists():
+    if mcp_needs_install(mcp_dir):
         subprocess.check_call([npm, "install"], cwd=mcp_dir, env=env)
 
     backend = run(

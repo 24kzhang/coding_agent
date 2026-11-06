@@ -4,7 +4,8 @@
   "private": true,
   "description": "Coding Agent 本地 MCP 服务依赖",
   "dependencies": {
-    "@modelcontextprotocol/server-filesystem": "2026.7.10"
+    "@modelcontextprotocol/server-filesystem": "2026.7.10",
+    "yuque-mcp": "1.0.0"
   },
   "overrides": {
     "glob": "13.0.6"

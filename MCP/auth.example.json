@@ -1,5 +1,6 @@
 {
   "tokens": {
-    "github": "......"
+    "github": "请填写本机 GitHub 令牌",
+    "yuque": "请填写本机语雀个人访问令牌"
   }
 }

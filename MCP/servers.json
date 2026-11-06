@@ -48,6 +48,24 @@
       "oauth_client_id": "Ov23ctZDe8AJr0QMDiIq",
       "oauth_scopes": "repo read:org read:user user:email",
       "auth_token_env": "GITHUB_PERSONAL_ACCESS_TOKEN"
+    },
+    {
+      "id": "yuque",
+      "name": "语雀",
+      "description": "语雀官方 MCP，可查询知识库、搜索和读取文档，也支持创建与更新内容；写入操作需用户明确要求。",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "node",
+      "args": [
+        "${agent_root}/MCP/node_modules/yuque-mcp/dist/cli.js"
+      ],
+      "env": {},
+      "cwd": "${agent_root}",
+      "timeout": 90,
+      "persistent": false,
+      "always_on": false,
+      "shared": false,
+      "auth_token_env": "YUQUE_PERSONAL_TOKEN"
     }
   ]
 }
