@@ -1,0 +1,15 @@
+{"id":13,"ts":"2026-10-27T07:05:32Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「语雀」已连接，发现 19 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:05:32Z"}}
+{"id":14,"ts":"2026-10-27T07:05:40Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「网络搜索（常驻）」已连接，发现 2 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:05:40Z"}}
+{"id":16,"ts":"2026-10-27T07:05:44Z","ag":"mcp","tl":"event","k":"tool","out":"已调用 mcp__yuque__yuque_get_user：成功","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:05:44Z"}}
+{"id":28,"ts":"2026-10-27T07:06:34Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「网络搜索（常驻）」已连接，发现 2 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:06:34Z"}}
+{"id":36,"ts":"2026-10-27T07:06:38Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「语雀」已连接，发现 19 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:06:38Z"}}
+{"id":38,"ts":"2026-10-27T07:06:41Z","ag":"mcp","tl":"event","k":"tool","out":"已调用 mcp__yuque__yuque_list_books：成功","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:06:41Z"}}
+{"id":50,"ts":"2026-10-27T07:10:25Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「网络搜索（常驻）」已连接，发现 2 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:10:25Z"}}
+{"id":82,"ts":"2026-10-27T07:12:47Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「语雀」已连接，发现 19 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:12:47Z"}}
+{"id":83,"ts":"2026-10-27T07:12:52Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「网络搜索（常驻）」已连接，发现 2 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:12:52Z"}}
+{"id":85,"ts":"2026-10-27T07:12:56Z","ag":"mcp","tl":"event","k":"tool","out":"已调用 mcp__yuque__yuque_get_user：成功","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:12:56Z"}}
+{"id":86,"ts":"2026-10-27T07:12:56Z","ag":"mcp","tl":"event","k":"tool","out":"已调用 mcp__yuque__yuque_list_books：成功","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:12:56Z"}}
+{"id":103,"ts":"2026-10-27T07:14:40Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「语雀」已连接，发现 19 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:14:40Z"}}
+{"id":104,"ts":"2026-10-27T07:14:44Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「网络搜索（常驻）」已连接，发现 2 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:14:44Z"}}
+{"id":116,"ts":"2026-10-27T07:15:21Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「网络搜索（常驻）」已连接，发现 2 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:15:21Z"}}
+{"id":124,"ts":"2026-10-27T07:15:25Z","ag":"mcp","tl":"event","k":"ready","out":"MCP「语雀」已连接，发现 19 个工具","m":{"tokens":0,"data":{},"event_ts":"2026-10-27T07:15:25Z"}}
