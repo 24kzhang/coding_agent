@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from backend.agents.prompts import ANSWER_PROMPT, MCP_ANSWER_PROMPT
 from backend.agents.types import AgentState
+from backend.tools.specs import tool_specs
 from llm import LlmBalanceError, LlmClient, LlmError
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
     mcp_prompt = graph._mcp_prompt(state)
     observations: list[str] = []
     seen_actions: set[str] = set()
+    local_tools = {item["name"] for item in tool_specs() if item["mode"] != "finish"}
     final_text = ""
     model_name = str(getattr(getattr(client, "cfg", None), "model", "")).lower()
 
@@ -49,6 +51,8 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
             },
         ]
         try:
+            messages = graph.model_store.redact(graph._role_context(state, "answer", messages))
+            messages, _ = graph._maybe_compact_messages(state, "answer", messages, client, output_limit=3_000)
             if isinstance(client, LlmClient):
                 data = client.chat_json(
                     messages,
@@ -64,35 +68,29 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
             final_text = f"已选择的 MCP 工具发现完成，但答疑模型无法继续处理：{exc}"
             break
 
-        actions = [
-            item
-            for item in graph._normalize_actions(data.get("actions"), mcp_tools)
-            if str(item.get("tool") or "").startswith("mcp__")
-        ][:2]
-        if not actions and data.get("done"):
+        proposed = data.get("actions")
+        blocked = []
+        if isinstance(proposed, list):
+            blocked = [item for item in proposed if isinstance(item, dict)
+                       and isinstance(item.get("tool"), str) and item["tool"] in local_tools]
+            if blocked:
+                observations.append("答疑角色已拒绝本地文件和命令工具。")
+                proposed = [item for item in proposed if item not in blocked]
+        actions = graph._normalize_mcp_actions(proposed, mcp_tools)
+        if not actions and not blocked and data.get("done") is True:
             final_text = _answer_summary(data.get("summary"), "MCP 查询已完成。")
             break
         if not actions:
             observations.append("模型没有给出 MCP 动作或完成回答；请直接总结 tools/list，或调用一个已列出的 MCP 工具。")
             continue
 
-        for action in actions:
-            signature = json.dumps(action, ensure_ascii=False, sort_keys=True)
-            if signature in seen_actions:
-                final_text = _synthesize_mcp_answer(graph, state, client, observations)
-                break
-            seen_actions.add(signature)
-            result = graph._call_mcp_action(action, state)
-            observation = graph._trim(str(result.get("text") or "MCP 工具没有返回文本"), 12000)
-            observations.append(observation)
-            graph._emit(
-                state,
-                "mcp",
-                "tool",
-                f"已调用 {action['tool']}：{'成功' if result.get('ok') else '失败'}",
-            )
-        if final_text:
+        if any(
+            not action.get("_error") and json.dumps(action, ensure_ascii=False, sort_keys=True) in seen_actions
+            for action in actions
+        ):
+            final_text = _synthesize_mcp_answer(graph, state, client, observations)
             break
+        observations.extend(graph._mcp_observations(state, "mcp", actions, seen_actions))
 
     if not final_text:
         final_text = (
@@ -117,6 +115,8 @@ def _plain_answer(graph: AgentGraph, state: AgentState, client: object) -> str:
         },
     ]
     try:
+        messages = graph.model_store.redact(graph._role_context(state, "answer", messages))
+        messages, _ = graph._maybe_compact_messages(state, "answer", messages, client, output_limit=2_048)
         text = client.chat(messages, temperature=0.2).strip()
         graph._add_tokens(state, client.last_usage, agent="answer", model_id=str(getattr(getattr(client, "cfg", None), "id", "")), effort=str(getattr(client, "default_effort", "")))
     except LlmBalanceError:
@@ -170,4 +170,4 @@ def _synthesize_mcp_answer(
     except LlmBalanceError:
         raise
     except LlmError as exc:
-        return f"MCP 工具调用成功，但最终总结模型失败：{exc}"
+        return f"MCP 工具已返回结果，但最终总结模型失败：{exc}"

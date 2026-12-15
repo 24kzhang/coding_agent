@@ -8,6 +8,7 @@ import base64
 import json
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from html import unescape
 from pathlib import Path
@@ -28,6 +29,10 @@ class LlmBalanceError(LlmError):
 
 class LlmOutputLimitError(LlmError):
     """已付费输出达到上限，但没有产出完整结构化结果。"""
+
+
+class LlmContextLimitError(LlmError):
+    """供应商拒绝了超出上下文窗口的请求。"""
 
 
 def unavailable_error(error: Exception) -> bool:
@@ -254,6 +259,28 @@ class LlmClient:
         return False
 
     @staticmethod
+    def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise LlmError("模型工具参数含重复字段，未执行任何动作")
+            result[key] = value
+        return result
+
+    @staticmethod
+    def _reject_json_constant(_value: str) -> Any:
+        raise LlmError("模型工具参数含非标准 JSON 数值，未执行任何动作")
+
+    @classmethod
+    def _strict_json(cls, value: str) -> Any:
+        return json.loads(value, object_pairs_hook=cls._unique_json_object, parse_constant=cls._reject_json_constant)
+
+    @staticmethod
+    def _unwrap_json_fence(text: str) -> str:
+        match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL | re.IGNORECASE)
+        return match.group(1).strip() if match else text
+
+    @staticmethod
     def _tool_arguments(value: Any) -> dict[str, Any]:
         """兼容字符串或已解码对象，保留严格校验且不回显任何参数正文。"""
 
@@ -262,7 +289,7 @@ class LlmClient:
         if not isinstance(value, str):
             raise LlmError("原生工具参数必须是 JSON 对象或对象字符串")
         try:
-            result = json.loads(value)
+            result = LlmClient._strict_json(value)
         except json.JSONDecodeError as exc:
             raise LlmError(f"原生工具调用参数不是合法 JSON：{exc.msg}，位置 {exc.pos}") from exc
         if not isinstance(result, dict):
@@ -325,19 +352,22 @@ class LlmClient:
                     self._check_completion(data)
                     actions: list[dict[str, Any]] = []
                     summary_parts: list[str] = []
+                    calls: list[dict[str, Any]] = []
                     for item in data.get("output") or []:
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "function_call":
                             arguments = self._tool_arguments(item.get("arguments", "{}"))
-                            actions.append(self._native_action(str(item.get("name") or ""), arguments))
+                            name = str(item.get("name") or "")
+                            actions.append(self._native_action(name, arguments))
+                            calls.append(self._native_call(item.get("call_id"), name, arguments))
                         elif item.get("type") == "message":
                             summary_parts.extend(
                                 str(part.get("text") or "")
                                 for part in item.get("content") or []
                                 if isinstance(part, dict) and part.get("type") in {"output_text", "text"}
                             )
-                    return self._tool_result(actions, "".join(summary_parts))
+                    return self._tool_result(actions, "".join(summary_parts), calls)
         raise LlmError(last_error or "Responses API 接口不存在")
 
     def _chat_tools(
@@ -397,29 +427,29 @@ class LlmClient:
                 self.last_usage = self._usage(data, messages)
                 self._check_completion(data)
                 actions: list[dict[str, Any]] = []
-                for call in message.get("tool_calls") or []:
-                    function = call.get("function") or {}
+                calls: list[dict[str, Any]] = []
+                raw_calls = message.get("tool_calls") or []
+                if not isinstance(raw_calls, list):
+                    raise LlmError("原生工具调用必须是列表")
+                for call in raw_calls:
+                    if not isinstance(call, dict) or call.get("type", "function") != "function":
+                        raise LlmError("模型返回了无效的原生函数调用")
+                    function = call.get("function")
+                    if not isinstance(function, dict):
+                        raise LlmError("原生工具调用缺少函数对象")
                     try:
                         arguments = self._tool_arguments(function.get("arguments", "{}"))
                     except LlmError as exc:
                         if self.last_usage.completion >= int(self.effective_output_limit(max_tokens, effort) * 0.95):
                             raise LlmOutputLimitError("原生工具参数在有效生成预算处未完成，未执行任何动作") from exc
                         raise
-                    actions.append(self._native_action(str(function.get("name") or ""), arguments))
-                result = self._tool_result(actions, self._content_text(message.get("content") or ""))
-                calls = []
-                for index, call in enumerate(message.get("tool_calls") or []):
-                    function = call.get("function") or {}
-                    arguments = function.get("arguments", "{}")
-                    calls.append({"id": str(call.get("id") or f"call_{index}"), "type": "function", "function": {
-                        "name": str(function.get("name") or ""),
-                        "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False),
-                    }})
-                if calls:
-                    result["native_message"] = {"role": "assistant", "content": self._content_text(message.get("content") or ""), "tool_calls": calls}
-                    if isinstance(message.get("reasoning_content"), str):
-                        result["native_message"]["reasoning_content"] = message["reasoning_content"]
-                return result
+                    name = str(function.get("name") or "")
+                    actions.append(self._native_action(name, arguments))
+                    calls.append(self._native_call(call.get("id"), name, arguments))
+                return self._tool_result(
+                    actions, self._content_text(message.get("content") or ""), calls,
+                    reasoning=message.get("reasoning_content"),
+                )
         raise LlmError(last_error or "没有可用的模型接口地址")
 
     def _stream_tool_data(self, response: httpx.Response) -> dict[str, Any]:
@@ -482,31 +512,47 @@ class LlmClient:
         return data
 
     @staticmethod
-    def _native_action(name: str, arguments: Any) -> dict[str, Any]:
-        """原生工具的身份来自供应商结构，不能被参数覆盖。"""
+    def _native_action(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """原生调用的工具名称来自协议字段，MCP 参数保持原始结构。"""
 
+        if name.startswith("mcp__"):
+            return {"tool": name, "arguments": arguments}
         if not isinstance(arguments, dict) or "tool" in arguments:
             raise LlmError("原生工具调用参数必须是对象，且不得覆盖工具名称")
         return {"tool": name, **arguments}
 
     @staticmethod
-    def _tool_result(actions: list[dict[str, Any]], summary: str) -> dict[str, Any]:
-        """规范化模型返回的工具调用结果。"""
-        finish = next((item for item in actions if item.get("tool") == "finish"), None)
-        executable = [item for item in actions if item.get("tool") != "finish"]
-        if finish and not executable:
-            return {
-                "thought": "",
-                "actions": [],
-                "done": True,
-                "summary": str(finish.get("summary") or summary or "任务已完成。"),
-            }
+    def _native_call(call_id: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return {
-            "thought": summary,
-            "actions": executable,
-            "done": False,
-            "summary": "",
+            "id": str(call_id or f"call_{uuid.uuid4().hex}"),
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
         }
+
+    @staticmethod
+    def _tool_result(
+        actions: list[dict[str, Any]], summary: str, calls: list[dict[str, Any]] | None = None,
+        *, reasoning: Any = None,
+    ) -> dict[str, Any]:
+        """保留供应商调用 ID，只有有效的独立完成动作可以结束阶段。"""
+
+        finishes = [item for item in actions if item.get("tool") == "finish"]
+        if finishes:
+            finish = finishes[0]
+            if len(finishes) != 1 or set(finish) != {"tool", "summary"} or not isinstance(finish["summary"], str) or not finish["summary"].strip():
+                raise LlmError("finish 必须只提供非空字符串 summary，且每批最多一次")
+        executable = [item for item in actions if item.get("tool") != "finish"]
+        done = bool(finishes and not executable)
+        result = {"thought": "" if done else summary, "actions": executable, "done": done,
+                  "summary": finishes[0]["summary"] if done else ""}
+        if calls:
+            if len({call["id"] for call in calls}) != len(calls):
+                raise LlmError("原生工具调用 ID 重复，未执行任何动作")
+            native: dict[str, Any] = {"role": "assistant", "content": summary, "tool_calls": calls}
+            if isinstance(reasoning, str):
+                native["reasoning_content"] = reasoning
+            result["native_message"] = native
+        return result
 
     def _chat_completions(
         self,
@@ -678,6 +724,24 @@ class LlmClient:
         for message in messages:
             role = str(message.get("role") or "user")
             content = message.get("content", "")
+            if responses and role == "tool":
+                normalized.append({
+                    "type": "function_call_output",
+                    "call_id": message["tool_call_id"],
+                    "output": self._content_text(content or ""),
+                })
+                continue
+            if responses and message.get("tool_calls"):
+                if content:
+                    normalized.append({"role": "assistant", "content": content})
+                for call in message["tool_calls"]:
+                    normalized.append({
+                        "type": "function_call",
+                        "call_id": call["id"],
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    })
+                continue
             if not responses and (message.get("tool_calls") or role == "tool"):
                 item = {"role": role, "content": self._content_text(content or "")}
                 if role == "assistant":
@@ -773,6 +837,11 @@ class LlmClient:
         if self.cfg.api_key:
             safe = safe.replace(self.cfg.api_key, "[密钥已脱敏]")
         lower = safe.lower()
+        if status in {400, 413, 422} and any(marker in lower for marker in (
+            "context_length_exceeded", "context_window_exceeded", "maximum context length",
+            "context window exceeded", "上下文长度超限",
+        )):
+            raise LlmContextLimitError("供应商报告输入超出模型上下文窗口")
         balance_markers = (
             "insufficient balance",
             "insufficient quota",
@@ -832,6 +901,12 @@ class LlmClient:
         length_stop = any(isinstance(item, dict) and item.get("finish_reason") in {"length", "max_tokens"} for item in choices)
         if reason in {"max_output_tokens", "max_tokens"} or length_stop:
             raise LlmOutputLimitError("供应商报告输出预算耗尽，响应尚未完成")
+        if reason in {"context_length_exceeded", "context_window_exceeded"}:
+            raise LlmContextLimitError("供应商报告输入超出模型上下文窗口")
+        if data.get("status") in {"incomplete", "failed", "cancelled"} or any(
+            isinstance(item, dict) and item.get("finish_reason") == "content_filter" for item in choices
+        ):
+            raise LlmError("供应商未完整返回响应，未执行任何工具动作")
 
     @staticmethod
     def _messages_text(messages: list[dict[str, Any]]) -> str:
@@ -949,12 +1024,10 @@ class LlmClient:
                 )
             actions = result.get("actions") or []
             if not actions:
-                text = str(result.get("summary") or "").strip()
-                if text.startswith("```"):
-                    text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```"))
+                text = self._unwrap_json_fence(str(result.get("summary") or "").strip())
                 try:
-                    plain = json.loads(text)
-                except (ValueError, json.JSONDecodeError):
+                    plain = self._strict_json(text)
+                except json.JSONDecodeError:
                     plain = None
                 if isinstance(plain, dict) and plain:
                     if set(plain) == {"result"} and isinstance(plain["result"], dict):
@@ -981,12 +1054,9 @@ class LlmClient:
                 if not any(marker in error_text for marker in unsupported_markers):
                     raise
                 raw_text = self.chat(messages, **chat_kwargs).strip()
-        text = raw_text
-        if text.startswith("```"):
-            lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
-            text = "\n".join(lines).strip()
+        text = self._unwrap_json_fence(raw_text)
         try:
-            parsed = json.loads(text)
+            parsed = self._strict_json(text)
         except json.JSONDecodeError:
             pass
         else:
@@ -1006,9 +1076,11 @@ class LlmClient:
         if candidate:
             text = candidate
         try:
-            parsed = json.loads(text)
+            parsed = self._strict_json(text)
             if not isinstance(parsed, dict):
                 raise LlmError("模型 JSON 顶层必须是对象")
+            if candidate and ("actions" in parsed or "done" in parsed):
+                raise LlmError("模型在说明文字中嵌入了工具协议，请单独返回完整的动作对象")
             return parsed
         except json.JSONDecodeError as exc:
             limit = min(max_tokens or self.cfg.max_output_tokens, self.cfg.max_output_tokens)
@@ -1044,13 +1116,14 @@ class LlmClient:
                 value = value.removeprefix("\n").removesuffix("\n")
                 if key in {"expected", "max_chars", "max_results", "start", "arguments", "paths", "texts"}:
                     try:
-                        parsed: Any = json.loads(value)
+                        parsed: Any = self._strict_json(value)
                     except json.JSONDecodeError as exc:
                         raise LlmError("XML 工具类型参数不是合法 JSON") from exc
                     arguments[key] = parsed
                 else:
                     arguments[key] = value
-            actions.append(self._native_action(name, arguments))
+            actions.append({"tool": name, **arguments} if name.startswith("mcp__") and "tool" not in arguments
+                           else self._native_action(name, arguments))
         if not actions:
             raise LlmError("XML 没有有效工具调用")
         return self._tool_result(actions, text[:start].strip())
@@ -1083,13 +1156,14 @@ class LlmClient:
                     raise LlmError("DSML 工具参数重复，未执行任何动作")
                 if is_string == "false":
                     try:
-                        value = json.loads(raw)
+                        value = self._strict_json(raw)
                     except json.JSONDecodeError as exc:
                         raise LlmError("DSML 非字符串参数不是合法 JSON") from exc
                 else:
                     value = raw
                 arguments[key] = value
-            actions.append(self._native_action(name, arguments))
+            actions.append({"tool": name, **arguments} if name.startswith("mcp__") and "tool" not in arguments
+                           else self._native_action(name, arguments))
         if not actions:
             raise LlmError("DSML 没有包含有效工具动作")
         return self._tool_result(actions, "")
@@ -1110,30 +1184,38 @@ class LlmClient:
         if not matches:
             return None
 
+        prefix = text[:matches[0].start()]
+        suffix = text[matches[0].start():]
+        if call_pattern.sub("", suffix).strip() or "```" in prefix or re.search(
+            r"</?longcat_(?:tool_call|arg_key|arg_value)\b", prefix
+        ):
+            raise LlmError("LongCat 工具边界不完整，未执行任何动作")
         actions: list[dict[str, Any]] = []
-        done = False
-        summary = ""
         integer_keys = {"expected", "max_chars", "max_results", "start"}
         for match in matches:
             tool = unescape(match.group(1).strip())
-            action: dict[str, Any] = {"tool": tool}
-            for arg_match in arg_pattern.finditer(match.group(2)):
+            body = match.group(2)
+            if arg_pattern.sub("", body).strip():
+                raise LlmError("LongCat 工具参数边界不完整，未执行任何动作")
+            arguments: dict[str, Any] = {}
+            for arg_match in arg_pattern.finditer(body):
                 key = unescape(arg_match.group(1).strip())
+                if key in arguments or key == "tool":
+                    raise LlmError("LongCat 工具参数重复或覆盖工具名称，未执行任何动作")
                 value: Any = unescape(arg_match.group(2).strip())
-                if key in integer_keys:
+                if key in integer_keys and not tool.startswith("mcp__"):
                     try:
                         value = int(value)
                     except ValueError:
                         pass
-                action[key] = value
-            if tool in {"done", "finish"}:
-                done = True
-                summary = str(action.get("summary") or action.get("content") or "任务已完成。")
-                continue
-            actions.append(action)
-
-        thought = call_pattern.sub("", text).strip() or "模型返回 LongCat 原生工具调用。"
-        return {"thought": thought, "actions": actions, "done": done, "summary": summary}
+                arguments[key] = value
+            if tool == "done":
+                tool = "finish"
+                if "content" in arguments and "summary" not in arguments:
+                    arguments["summary"] = arguments.pop("content")
+            actions.append({"tool": tool, **arguments})
+        thought = prefix.strip() or "模型返回 LongCat 原生工具调用。"
+        return {**self._tool_result(actions, thought), "thought": thought}
 
     def _content_text(self, content: Any) -> str:
         """把兼容接口返回的 content 统一转换为纯文本。"""

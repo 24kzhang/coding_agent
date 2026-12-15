@@ -35,7 +35,7 @@ from backend.tools import FsTool, GitTool, tool_specs
 from backend.tools.reads import inspection_read
 from backend.tools.scope import delivery_root, tool_path
 from llm import LlmBalanceError, LlmClient, LlmError
-from llm.client import LlmOutputLimitError, unavailable_error
+from llm.client import LlmContextLimitError, LlmOutputLimitError, unavailable_error
 
 if TYPE_CHECKING:
     from backend.agents.graph import AgentGraph
@@ -493,6 +493,8 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
     native_fallback = False
     coder_output_limit = CODER_OUTPUT_TOKENS
     native_trace = ToolTrace()
+    running_summary: dict | None = None
+    unknown_commands: set[str] = set()
     for step in range(1, max_steps + 1):
         native_trace.complete(observations)
         native_mode = isinstance(client, LlmClient) and "tools" in getattr(client.cfg, "capabilities", []) and empty_steps < 2 and not native_fallback
@@ -508,6 +510,7 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
         reads_forbidden = _guidance_forbids_reads(state)
         recent_observations = [_middle_trim(item, 1_200) for item in observations[-6:]]
         current_snapshots: list[str] = []
+        snapshot_proofs: dict[str, str] = {}
         visible_complete_paths: set[str] = set()
         visible_cached_paths: set[str] = set()
         snapshot_budget = SNAPSHOT_BUDGET
@@ -523,7 +526,9 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                 visible_complete_paths.add(path)
             if snapshot == content:
                 visible_cached_paths.add(path)
-            current_snapshots.append(f"[{path} 当前内容{segment}]\n{snapshot}")
+            proof = f"[{path} 当前内容{segment}]\n{snapshot}"
+            snapshot_proofs[path] = proof
+            current_snapshots.append(proof)
             snapshot_budget -= len(snapshot)
         progress = "、".join(progress_items[-30:]) or "尚未执行成功工具"
         manifest = "、".join(current_files[:120]) or "空项目"
@@ -589,24 +594,34 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                 "content": graph._multimodal_content(stable_text, state, dynamic_text),
             },
         ]
-        protocol = getattr(getattr(client, "cfg", None), "protocol", "auto")
-        chat_history = protocol == "chat_completions" or (protocol == "auto" and "deepseek" not in model_name and "qwen3.8" not in model_name)
-        if native_mode and chat_history:
-            messages = [messages[0], {"role": "user", "content": graph._multimodal_content(stable_text, state)},
-                        *native_trace.messages(), {"role": "user", "content": dynamic_text}]
+        native_specs = _native_coder_specs(mcp_tools, reads_forbidden, state.get("repo") is not None) if native_mode else []
+        if native_mode:
+            messages = [
+                messages[0], {"role": "user", "content": graph._multimodal_content(stable_text, state)},
+                *([running_summary] if running_summary else []),
+                *native_trace.messages(), {"role": "user", "content": dynamic_text},
+            ]
+        elif running_summary:
+            messages.insert(-1, running_summary)
+        if running_summary is None:
+            messages = graph._role_context(state, "coder", messages)
         messages = graph.model_store.redact(messages)
         usage_before = getattr(client, "last_usage", None)
         try:
+            requested = graph._context_output_limit(client, coder_output_limit)
             messages, _ = graph._maybe_compact_messages(
-                state,
-                "coder",
-                messages,
-                client,
-                output_limit=coder_output_limit,
+                state, "coder", messages, client, output_limit=requested, tools=native_specs,
             )
-            output_limit = graph._check_model_budget(state, coder_output_limit)
+            shown = graph._message_text(messages[-1]) if messages else ""
+            visible_cached_paths.intersection_update(path for path, proof in snapshot_proofs.items() if proof in shown)
+            visible_complete_paths.intersection_update(visible_cached_paths)
+            output_limit = graph._check_model_budget(state, requested)
             if native_mode:
-                native_specs = _native_coder_specs(mcp_tools, reads_forbidden, state.get("repo") is not None)
+                native_trace.retain(messages)
+            running_summary = next((
+                item for item in reversed(messages) if item.get("_memory_summary") == "request"
+            ), running_summary)
+            if native_mode:
                 data = client.chat_tools(
                     messages,
                     native_specs,
@@ -628,6 +643,10 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
             failed_usage = getattr(client, "last_usage", None)
             if failed_usage is not usage_before:
                 graph._add_tokens(state, failed_usage, agent="coder", model_id=str(getattr(getattr(client, "cfg", None), "id", "")), effort=str(getattr(client, "default_effort", "")), failed=True)
+            if isinstance(exc, LlmContextLimitError):
+                if graph._recover_context_limit(state, "coder", client, messages) or switch_coder_model("上下文持续超限"):
+                    continue
+                raise
             error_text = str(exc)[:240]
             if unavailable_error(exc):
                 graph.unavailable_models.add(str(getattr(getattr(client, "cfg", None), "id", "")))
@@ -751,9 +770,30 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
         thought = data.get("thought", "")
         if thought:
             graph._emit(state, "coder", "thought", thought)
-        actions = graph._normalize_actions(data.get("actions"), mcp_tools)
+        actions = graph._normalize_actions(
+            data.get("actions"), mcp_tools,
+            allowed_names={item["name"] for item in native_specs} if native_mode else None,
+        )
         invalid_actions = [str(action["_error"]) for action in actions if action.get("_error")]
+        if not invalid_actions:
+            for index, action in enumerate(actions):
+                tool = action["tool"]
+                paths = action.get("paths", []) if tool.startswith("assert_text_") else [action["path"]] if "path" in action else []
+                try:
+                    for path in paths:
+                        write = tool in {"write_file", "append_file", "replace_file", "replace_block"}
+                        fs.safe(tool_path(fs, state, path, write=write))
+                except (OSError, ValueError) as exc:
+                    message = graph.model_store.redact_text(str(exc))
+                    invalid_actions.append(message)
+                    native_trace.record(index, {"ok": False, "executed": False, "reason": "invalid_path", "text": message})
         if invalid_actions:
+            for index, action in enumerate(actions):
+                if action.get("_error"):
+                    native_trace.record(index, {
+                        "ok": False, "executed": False,
+                        "reason": "invalid_arguments", "text": action["_error"],
+                    })
             action_protocol_failures += 1
             observations.append("本批工具尚未执行，必须修正参数：" + "；".join(invalid_actions[:3]))
             terminal = action_protocol_failures >= 3
@@ -773,7 +813,7 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
             marker in failed_tests
             for marker in ("缺失", "不存在", "尚未创建", "没有交付")
         )
-        if not actions and data.get("done") is True and not unresolved_missing_delivery and not preflight_issues:
+        if not actions and data.get("done") is True and not unresolved_missing_delivery and not preflight_issues and not failed_checks:
             empty_steps = 0
             coding_ok = True
             coding_summary = graph._clean_summary(data.get("summary"), "Coding 阶段已完成。")
@@ -930,6 +970,9 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                         "写入被忽略的私密配置；源码、脚本、命令和测试必须使用占位符或从配置读取。"
                     ),
                 }
+            elif tool == "run_command" and signature in unknown_commands:
+                observation = {"ok": False, "executed": False, "reason": "previous_outcome_unknown",
+                               "text": "上次命令超时且可能已经产生副作用。请先检查实际状态，避免重复执行。"}
             elif reads_forbidden and (tool in {"list_files", "read_file", "search_files"} or inspection_command):
                 duplicate_read_failures += 1
                 idle_after_mutation = 0
@@ -1123,10 +1166,11 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                     search_cache[signature] = observation
             if not observation.get("cached"):
                 seen_actions.add(signature)
-                # 超时通常表示外部进程尚未完成或首次启动较慢；把命令
-                # 记为不可重试会让 Agent 无法在环境修复后重新验收。
                 if tool == "run_command" and (observation.get("result") or {}).get("timed_out"):
-                    seen_actions.discard(signature)
+                    if _is_verification_command(str(action.get("cmd", ""))):
+                        seen_actions.discard(signature)
+                    else:
+                        unknown_commands.add(signature)
             if observation.get("ok") and observation.get("content_available") is not False and tool == "read_file" and observation.get("exists") is not False:
                 read_cache[signature] = {**observation, "read": dict(observation.get("read") or {})}
                 if len(read_cache) > 24:
@@ -1222,8 +1266,9 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                 if _is_verification_command(command) and (observation.get("result") or {}).get("code") != 126:
                     verification_commands.append(command)
             native_trace.record(action_index, graph.model_store.redact(observation))
+            call_id = native_trace.call_id(action_index)
             graph._emit(state, "coder", "tool", observation["text"], data={
-                **observation, "tool": tool,
+                **observation, "tool": tool, **({"call_id": call_id} if call_id else {}),
                 "arguments": {"说明": "参数被凭据守卫拒绝"} if secret_write else action,
                 "path": path,
                 "command": "[参数被凭据守卫拒绝]" if secret_write else str(action.get("cmd") or ""),
@@ -1287,7 +1332,7 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
             graph._emit(state, "coder", "error", coding_summary)
             break
         if data.get("done") is True:
-            if action_failed or preflight_issues:
+            if action_failed or preflight_issues or failed_checks:
                 observations.append("本轮仍有失败动作或待修合同，不能标记完成；请修正后运行实际验证。")
                 continue
             coding_ok = True

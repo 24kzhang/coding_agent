@@ -361,24 +361,33 @@ class MemoryStore:
                 self._atomic_write(path, current)
         return "全局长期记忆" if global_scope else "项目长期记忆"
 
+    @staticmethod
+    def _log_summary(record: dict[str, Any]) -> bool:
+        """旧版本请求摘要也没有可靠的日志覆盖边界。"""
+        meta = record.get("m") or {}
+        return meta.get("scope") != "request" and "message_count" not in meta
+
     def latest_agent_summary(
         self,
         workdir: str,
         session_id: str,
         agent: str,
+        *,
+        log_only: bool = False,
     ) -> dict[str, Any] | None:
-        """读取某个 Agent 最近一次摘要，供下一次压缩增量合并。"""
+        """读取角色摘要，日志投影只接收具有真实覆盖边界的摘要。"""
 
         if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
             raise ValueError("非法智能体名称")
         path = self.session_dir(workdir, session_id) / "agents" / str(agent) / "sum.jsonl"
         with self.lock:
-            records = [
-                rec
-                for rec in self._read_session_file(path)
-                if rec.get("tl") == "memory" and rec.get("k") == "summary"
-            ]
-        return records[-1] if records else None
+            records = self._read_session_file(path)
+        return next((
+            rec for rec in reversed(records)
+            if rec.get("tl") == "memory" and rec.get("k") == "summary"
+            and (rec.get("m") or {}).get("agent") == agent
+            and (not log_only or self._log_summary(rec))
+        ), None)
 
     def write_agent_summary(
         self,
@@ -446,6 +455,7 @@ class MemoryStore:
 
         with self.lock:
             session_dir = self.session_dir(workdir, session_id)
+            session_identity = session_dir.stat().st_ino
             max_chars = max(int(ctx * 4 * 0.65), 1000)
             if agent is None:
                 records = self._read_all_records(session_dir, include_summaries=False)
@@ -463,62 +473,81 @@ class MemoryStore:
                     raise ValueError("非法智能体名称")
                 safe_agent = str(agent)
                 log_path = session_dir / "agents" / safe_agent / "log.jsonl"
-                records = [rec for rec in self._read_session_file(log_path) if rec.get("k") != "summary"]
+                records = self._read_session_file(log_path)
                 summary_path = session_dir / "agents" / safe_agent / "sum.jsonl"
                 previous = [
                     rec
                     for rec in self._read_session_file(summary_path)
                     if rec.get("tl") == "memory" and rec.get("k") == "summary"
+                    and self._log_summary(rec) and (rec.get("m") or {}).get("agent") == safe_agent
                 ]
                 scope = "agent"
                 summary_agent = safe_agent
 
-            record_size = self._records_size(records)
-            if not records or record_size <= max_chars:
-                return None
             latest_cutoff = max((int(rec.get("id", 0)) for rec in records), default=0)
             previous_cutoff = int((previous[-1].get("m") or {}).get("cutoff", 0)) if previous else 0
             if previous_cutoff >= latest_cutoff:
                 return None
-            # 触发滞回：已有摘要后，至少积累上下文窗口的 10% 新记录再生成
-            # 下一份摘要，避免每个节点只追加一条事件就反复写 sum.jsonl。
-            if previous:
-                delta = [rec for rec in records if int(rec.get("id", 0)) > previous_cutoff]
-                if self._records_size(delta) < max(1000, int(max_chars * 0.10)):
-                    return None
-
-            # 采用 OpenHands/LangGraph 常见的首部 + 最近尾部策略：旧摘要覆盖
-            # 中间历史，最近 20 条日志继续原样保留，避免摘要发生在半个工具回合中。
-            keep_recent = min(20, max(4, len(records) // 5))
             eligible = [rec for rec in records if int(rec.get("id", 0)) > previous_cutoff]
-            candidates = eligible[:-keep_recent] if len(eligible) > keep_recent else []
+            previous_text = str(previous[-1].get("out") or "") if previous else ""
+            record_size = self._records_size(eligible) + len(previous_text)
+            if not eligible or record_size <= max_chars:
+                return None
+
+            # 限制的是待处理记录和摘要本身；已覆盖的日志不会计入下一次阈值。
+            keep_recent = min(20, max(2, len(eligible) // 5))
+            tail_budget = max(500, max_chars // 3)
+            recent_size = 0
+            recent_count = 0
+            for record in reversed(eligible):
+                cost = self._records_size([record])
+                if recent_count >= keep_recent or recent_size + cost > tail_budget:
+                    break
+                recent_size += cost
+                recent_count += 1
+            candidates = eligible[:len(eligible) - recent_count]
             if not candidates:
                 return None
-            latest_cutoff = max((int(rec.get("id", 0)) for rec in candidates), default=0)
-            previous_text = str(previous[-1].get("out") or "") if previous else ""
-            if summarize is not None:
-                summary_text = summarize(candidates, previous_text).strip()
-                summary_source = "llm"
-            else:
-                summary_text = ""
-                summary_source = "heuristic"
-            runtime_counts: dict[str, int] = {}
-            runtime_latest: dict[str, str] = {}
-            for rec in records:
-                if self._critical(rec):
-                    continue
-                key = f"{rec.get('ag', '')}/{rec.get('tl', '')}/{rec.get('k', '')}"
-                runtime_counts[key] = runtime_counts.get(key, 0) + 1
-                runtime_latest[key] = str(rec.get("out", ""))[-240:]
-            detail = [
-                {"key": key, "count": runtime_counts[key], "latest": runtime_latest[key]}
-                for key in sorted(runtime_counts)
+            latest_cutoff = int(candidates[-1]["id"])
+            previous_id = int(previous[-1]["id"]) if previous else 0
+
+        # 远程摘要期间其他会话可以读写；提交时检查是否已有更新的摘要。
+        summary_text = summarize(candidates, previous_text).strip() if summarize else ""
+        summary_source = "llm" if summary_text else "heuristic"
+        runtime_counts: dict[str, int] = {}
+        runtime_latest: dict[str, str] = {}
+        for rec in candidates:
+            if self._critical(rec):
+                continue
+            key = f"{rec.get('ag', '')}/{rec.get('tl', '')}/{rec.get('k', '')}"
+            runtime_counts[key] = runtime_counts.get(key, 0) + 1
+            runtime_latest[key] = str(rec.get("out", ""))[-240:]
+        detail = [
+            {"key": key, "count": runtime_counts[key], "latest": runtime_latest[key]}
+            for key in sorted(runtime_counts)[:16]
+        ]
+        if not summary_text:
+            evidence = [
+                f"[{rec.get('id')}] {rec.get('k')}：{str(rec.get('out') or '')[:320]}"
+                for rec in candidates[-6:]
             ]
-            if not summary_text:
-                summary_text = (
-                    f"{summary_agent} 旧运行过程已折叠；原始记录仍保存在对应 Agent 日志中。\n"
-                    + json.dumps(detail, ensure_ascii=False)
-                )
+            summary_text = "\n".join(
+                part for part in [f"{summary_agent} 旧运行过程已折叠，原始日志可回查。",
+                                 previous_text[:950], *evidence] if part
+            )
+        summary_text = summary_text[:4_000]
+
+        with self.lock:
+            if not session_dir.is_dir() or session_dir.stat().st_ino != session_identity:
+                return None
+            latest = [
+                rec for rec in self._read_session_file(summary_path)
+                if rec.get("tl") == "memory" and rec.get("k") == "summary"
+                and self._log_summary(rec)
+                and (rec.get("m") or {}).get("agent") == agent
+            ]
+            if (int(latest[-1]["id"]) if latest else 0) != previous_id:
+                return None
             if scope == "agent":
                 summary = self.write_agent_summary(
                     workdir,
@@ -534,7 +563,7 @@ class MemoryStore:
                         "threshold_chars": max_chars,
                         "runtime": detail,
                         "summary_source": summary_source,
-                        "kept_recent": keep_recent,
+                        "kept_recent": recent_count,
                     },
                 )
             else:
@@ -559,7 +588,7 @@ class MemoryStore:
                         "threshold_chars": max_chars,
                         "runtime": detail,
                         "summary_source": summary_source,
-                        "kept_recent": keep_recent,
+                        "kept_recent": recent_count,
                     },
                 }
                 summary_path.parent.mkdir(parents=True, exist_ok=True)
@@ -577,7 +606,7 @@ class MemoryStore:
                 "context_tokens": int(ctx),
                 "threshold_chars": max_chars,
                 "summary_source": summary_source,
-                "kept_recent": keep_recent,
+                "kept_recent": recent_count,
                 "summary_path": str(summary_path.relative_to(self.root)),
             }
 
@@ -696,42 +725,24 @@ class MemoryStore:
 
         records = self._read_all_records(session_dir)
         summaries = [
-            rec for rec in records if rec.get("tl") == "memory" and rec.get("k") == "summary"
+            rec for rec in records if rec.get("tl") == "memory" and rec.get("k") == "summary" and self._log_summary(rec)
         ]
+        raw = [rec for rec in records if rec.get("tl") != "memory" or rec.get("k") != "summary"]
         if not summaries:
-            return records
-        raw = [rec for rec in records if rec.get("k") != "summary"]
+            return raw
 
         # 旧版本的整会话摘要优先沿用旧视图，保证已有会话恢复语义不变。
         session_summaries = [
             rec for rec in summaries
             if not (rec.get("m") or {}).get("agent")
         ]
-        if session_summaries:
-            summary = session_summaries[-1]
-            cutoff = int((summary.get("m") or {}).get("cutoff", 0))
-            critical = [rec for rec in raw if int(rec.get("id", 0)) <= cutoff and self._critical(rec)]
-            recent = [rec for rec in raw if int(rec.get("id", 0)) > cutoff]
-            if len(recent) < 20:
-                recent_ids = {int(rec.get("id", 0)) for rec in raw[-(20 - len(recent)) :]}
-                recent = [
-                    self._compact_record(rec)
-                    for rec in raw
-                    if int(rec.get("id", 0)) in recent_ids and rec not in critical
-                ] + recent
-            active = [summary] + critical[-16:] + recent
-            unique: dict[int, dict[str, Any]] = {}
-            for rec in active:
-                unique[int(rec.get("id", 0))] = rec
-            return [summary] + [
-                rec for _, rec in sorted(unique.items()) if rec is not summary
-            ]
+        legacy = session_summaries[-1] if session_summaries else None
 
         # 新版本按角色分别压缩。没有该角色摘要的日志保持完整，角色之间互不
         # 折叠；这样每个 Agent 都可以依据自己的模型 ctx 独立控制上下文预算。
         latest_by_agent: dict[str, dict[str, Any]] = {}
         for summary in summaries:
-            agent = str((summary.get("m") or {}).get("agent") or summary.get("ag") or "").strip()
+            agent = str((summary.get("m") or {}).get("agent") or "").strip()
             if agent:
                 previous = latest_by_agent.get(agent)
                 if previous is None or int(summary.get("id", 0)) > int(previous.get("id", 0)):
@@ -751,7 +762,13 @@ class MemoryStore:
                     if int(rec.get("id", 0)) in recent_ids and rec not in critical
                 ] + recent
             active.extend([summary] + critical[-16:] + recent)
-        active.extend(rec for rec in raw if str(rec.get("ag", "")) not in covered_agents)
+        other = [rec for rec in raw if str(rec.get("ag", "")) not in covered_agents]
+        if legacy:
+            cutoff = int((legacy.get("m") or {}).get("cutoff", 0))
+            # 对话原文用于历史恢复和上下文构造，旧摘要只折叠运行细节。
+            active.append(legacy)
+            other = [rec for rec in other if int(rec.get("id", 0)) > cutoff or self._critical(rec)]
+        active.extend(other)
         unique: dict[int, dict[str, Any]] = {}
         for rec in active:
             unique[int(rec.get("id", 0))] = rec

@@ -10,16 +10,17 @@ from typing import Any
 def tool_specs() -> list[dict[str, Any]]:
     """返回 Coding 原生函数工具及其本地执行策略。"""
 
-    string = {"type": "string"}
-    public_path = {"type": "string", "description": "普通文本路径；有交付目录时新增文件可用项目相对路径，也可明确带交付前缀。输入文件按实际工作区路径读取。若用户明确要求参数前缀必须遵守。私密路径（.local/、.env、.ssh/、.aws/、model.json 等）只返回安全元信息，不提供正文，不允许普通工具写入；真实配置通过 model_copy。"}
+    string = {"type": "string", "minLength": 1}
+    public_path = {**string, "description": "普通文本路径；有交付目录时新增文件可用项目相对路径，也可明确带交付前缀。输入文件按实际工作区路径读取。若用户明确要求参数前缀必须遵守。私密路径（.local/、.env、.ssh/、.aws/、model.json 等）只返回安全元信息，不提供正文，不允许普通工具写入；真实配置通过 model_copy。"}
     short_text = {"type": "string", "maxLength": 6_000}
     match_text = {"type": "string", "maxLength": 6_000}
-    integer = {"type": "integer"}
-    array = {"type": "array", "items": string}
+    integer = {"type": "integer", "minimum": 1}
+    array = {"type": "array", "items": string, "minItems": 1}
+    paths = {**array, "items": public_path}
     definitions = [
-        ("read_file", "读取工作区文本文件的一段内容；文件统计与私密路径的安全元信息不提供正文，也不建立可修改快照", {"path": public_path, "start": integer, "max_chars": integer}, ["path"], "allow", "read"),
+        ("read_file", "读取工作区文本文件的一段内容；文件统计与私密路径的安全元信息不提供正文，也不建立可修改快照", {"path": public_path, "start": {"type": "integer", "minimum": 0}, "max_chars": integer}, ["path"], "allow", "read"),
         ("list_files", "列出工作区内受支持的文本文件", {}, [], "allow", "read"),
-        ("search_files", "在工作区文本文件中搜索内容", {"query": string, "max_results": integer}, ["query"], "allow", "read"),
+        ("search_files", "在工作区文本文件中搜索内容；path 省略或使用 . 均表示整个工作区", {"query": string, "max_results": integer, "path": {"const": "."}}, ["query"], "allow", "read"),
         (
             "write_file",
             "写入一个完整文本文件；正文不得超过 6000 字符，更长文件先写首块再用 append_file 分块追加",
@@ -57,8 +58,8 @@ def tool_specs() -> list[dict[str, Any]]:
             "allow",
             "write",
         ),
-        ("assert_text_absent", "负向断言：公开文件中必须不存在明确禁用文本；私密路径不可断言。检查应存在的配置或忽略规则请用 assert_text_present", {"paths": {"type": "array", "items": public_path}, "texts": array}, ["paths", "texts"], "allow", "read"),
-        ("assert_text_present", "正向断言：每个公开文件必须包含所有必需文本；用于确认公开配置与忽略规则已写入，私密路径只能查询元信息，不能断言正文", {"paths": {"type": "array", "items": public_path}, "texts": array}, ["paths", "texts"], "allow", "read"),
+        ("assert_text_absent", "负向断言：公开文件中必须不存在明确禁用文本；私密路径不可断言。检查应存在的配置或忽略规则请用 assert_text_present", {"paths": paths, "texts": array}, ["paths", "texts"], "allow", "read"),
+        ("assert_text_present", "正向断言：每个公开文件必须包含所有必需文本；用于确认公开配置与忽略规则已写入，私密路径只能查询元信息，不能断言正文", {"paths": paths, "texts": array}, ["paths", "texts"], "allow", "read"),
         ("run_command", "默认在用户声明的交付根目录运行一个独立命令；明确带工作区交付前缀的命令在父工作区运行。uv --project 不切目录：子项目模块调用应使用 uv run --directory <交付前缀> 和项目相对参数，或提供项目包导入配置。不支持管道、重定向、分号、&& 等复合 shell 语法，也不支持 python -c/node -e 等解释器内联代码。应写入脚本后运行。简单单文件 cat/head/tail 自动转换为受控文件读取（范围按字符或行），不执行 shell；grep/sed 应直接使用文件工具。已有仓库索引时目录确认返回缓存；Git 仅在执行目录有独立 .git 时可用", {"cmd": string}, ["cmd"], "ask", "write"),
         ("git_status", "读取 Git 工作区状态", {}, [], "allow", "read"),
         ("git_diff", "读取 Git 差异", {}, [], "allow", "read"),

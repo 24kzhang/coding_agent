@@ -21,7 +21,8 @@ frontend/dist/
 
 # 本地文档、任务工作区和运行记忆保留在本机。
 /output/
-/tests/
+/tests/*
+!/tests/test_protocol.py
 /docs/
 /run_test/context_compact/exercises-dataset/
 /memory/data/projects/6dca09af2726/sessions/157bfb46d0c4/_raw_archive_20261019/

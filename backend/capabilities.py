@@ -377,7 +377,7 @@ class McpClient:
                 parsed = httpx.URL(value)
                 if not parsed.scheme or not parsed.host:
                     raise ValueError("代理地址缺少协议或主机")
-                parsed.port
+                _ = parsed.port
             except (TypeError, ValueError, httpx.InvalidURL):
                 env.pop(name, None)
         return env
@@ -386,8 +386,7 @@ class McpClient:
         """连接 MCP 服务并返回标准化工具定义。"""
 
         if config.persistent:
-            result = self._connection(config, workdir).list_tools()
-            return self._tool_infos(result)
+            return self._connection(config, workdir).list_tools()
         return asyncio.run(self._list_tools(config, workdir))
 
     def call_tool(
@@ -701,8 +700,21 @@ class McpClient:
         """异步执行 MCP initialize 和 tools/list。"""
 
         async with self._session(config, workdir) as session:
-            result = await session.list_tools()
-        return self._tool_infos(result)
+            return await asyncio.wait_for(self._list_tool_pages(session), timeout=config.timeout)
+
+    async def _list_tool_pages(self, session: ClientSession) -> list[McpToolInfo]:
+        tools: list[McpToolInfo] = []
+        cursors: set[str] = set()
+        page = await session.list_tools()
+        while True:
+            tools.extend(self._tool_infos(page))
+            cursor = page.nextCursor
+            if not cursor:
+                return tools
+            if cursor in cursors:
+                raise ValueError("MCP 工具列表的分页游标重复")
+            cursors.add(cursor)
+            page = await session.list_tools(cursor=cursor)
 
     def _tool_infos(self, result: Any) -> list[McpToolInfo]:
         """把 MCP SDK 的工具列表转换成项目稳定使用的接口模型。"""
@@ -917,12 +929,16 @@ class _PersistentMcpSession:
 
         return self.thread.is_alive() and self.error is None
 
-    def list_tools(self) -> Any:
+    def list_tools(self) -> list[McpToolInfo]:
         """在持久会话的事件循环中执行 tools/list。"""
 
         session = self._wait_session()
-        future = asyncio.run_coroutine_threadsafe(session.list_tools(), self.loop)
-        return future.result(timeout=self.config.timeout)
+        future = asyncio.run_coroutine_threadsafe(self.client._list_tool_pages(session), self.loop)
+        try:
+            return future.result(timeout=self.config.timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         """在同一持久会话中执行工具，保留服务进程内的 OAuth 状态。"""
@@ -936,7 +952,11 @@ class _PersistentMcpSession:
             ),
             self.loop,
         )
-        return future.result(timeout=self.config.timeout)
+        try:
+            return future.result(timeout=self.config.timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def close(self) -> None:
         """通知连接协程退出并等待子进程清理。"""
