@@ -23,6 +23,7 @@ frontend/dist/
 /output/
 /tests/*
 !/tests/test_protocol.py
+!/tests/test_memory_recall.py
 /docs/
 /run_test/context_compact/exercises-dataset/
 /memory/data/projects/6dca09af2726/sessions/157bfb46d0c4/_raw_archive_20261019/

@@ -436,6 +436,443 @@ class MemoryStore:
             self.session_index[self._safe_session_id(session_id)] = str(Path(workdir).resolve())
             return record
 
+    def archive_raw_messages(
+        self,
+        workdir: str,
+        session_id: str,
+        agent: str,
+        messages: list[dict[str, Any]],
+        *,
+        summary_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """在请求级压缩替换活动上下文前，把原始消息完整归档到独立文件。
+
+        ``raw.jsonl`` 不进入活动读取视图和前端历史列表，只在缺失记忆回查时
+        由一次性历史查找会话按需检索。
+        """
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+            raise ValueError("非法智能体名称")
+        if not messages:
+            return None
+        record = {
+            "ts": utc_stamp(),
+            "ag": str(agent),
+            "tl": "memory",
+            "k": "raw_archive",
+            "summary_id": summary_id,
+            "messages": messages,
+        }
+        with self.lock:
+            path = self.session_dir(workdir, session_id) / "agents" / str(agent) / "raw.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                fh.flush()
+            self.session_index[self._safe_session_id(session_id)] = str(Path(workdir).resolve())
+        return record
+
+    def has_recallable_memory(self, workdir: str, session_id: str) -> bool:
+        """在不创建目录的前提下判断当前会话是否存在可询问的角色历史或压缩记忆。"""
+
+        try:
+            safe_id = self._safe_session_id(session_id)
+        except ValueError:
+            return False
+        session_dir = self.project_path(workdir) / "sessions" / safe_id
+        if not session_dir.is_dir():
+            return False
+        candidates = [
+            session_dir / "chat.jsonl",
+            session_dir / "tasks.jsonl",
+            *(p for p in session_dir.glob("agents/*/sum.jsonl") if p.parent.name != "llm"),
+            *(p for p in session_dir.glob("agents/*/log.jsonl") if p.parent.name != "llm"),
+            *(p for p in session_dir.glob("agents/*/raw.jsonl") if p.parent.name != "llm"),
+        ]
+        return any(path.is_file() and path.stat().st_size > 0 for path in candidates)
+
+    def has_compressed_memory(self, workdir: str, session_id: str) -> bool:
+        """判断当前会话是否已产生角色压缩摘要或原始消息归档。"""
+
+        try:
+            safe_id = self._safe_session_id(session_id)
+        except ValueError:
+            return False
+        session_dir = self.project_path(workdir) / "sessions" / safe_id
+        if not session_dir.is_dir():
+            return False
+        candidates = [
+            *session_dir.glob("agents/*/sum.jsonl"),
+            *session_dir.glob("agents/*/raw.jsonl"),
+        ]
+        return any(path.is_file() and path.stat().st_size > 0 for path in candidates)
+
+    def active_agent_memory(
+        self,
+        workdir: str,
+        session_id: str,
+        agent: str,
+        *,
+        recent_limit: int = 12,
+        max_chars: int = 12_000,
+    ) -> dict[str, Any]:
+        """读取负责角色当前持有的压缩记忆与未压缩活跃尾部，不含已折叠的原始历史。"""
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+            raise ValueError("非法智能体名称")
+        safe_id = self._safe_session_id(session_id)
+        session_dir = self.project_path(workdir) / "sessions" / safe_id
+        if not session_dir.is_dir():
+            return {
+                "agent": str(agent),
+                "log_summary": "",
+                "request_summary": "",
+                "cutoff": 0,
+                "recent_entries": [],
+                "has_memory": False,
+                "has_compressed_history": False,
+            }
+        with self.lock:
+            sum_path = session_dir / "agents" / str(agent) / "sum.jsonl"
+            log_path = session_dir / "agents" / str(agent) / "log.jsonl"
+            raw_path = session_dir / "agents" / str(agent) / "raw.jsonl"
+            summaries = [
+                rec
+                for rec in self._read_session_file(sum_path)
+                if rec.get("tl") == "memory"
+                and rec.get("k") == "summary"
+                and (rec.get("m") or {}).get("agent") == str(agent)
+            ]
+            log_summary = next((rec for rec in reversed(summaries) if self._log_summary(rec)), None)
+            request_summary = next((rec for rec in reversed(summaries) if not self._log_summary(rec)), None)
+            cutoff = int((log_summary.get("m") or {}).get("cutoff", 0)) if log_summary else 0
+            agent_logs = self._read_session_file(log_path)
+            active_tail = [rec for rec in agent_logs if int(rec.get("id", 0)) > cutoff]
+            recent_records = active_tail[-max(1, int(recent_limit)) :]
+            has_compressed = bool(log_summary or request_summary or (raw_path.is_file() and raw_path.stat().st_size > 0))
+            if not has_compressed and len(active_tail) > len(recent_records):
+                has_compressed = True
+            entries: list[str] = []
+            remaining = max(1_000, int(max_chars))
+
+            def add_entry(text: str) -> None:
+                nonlocal remaining
+                clean = str(text or "").strip()
+                if not clean or remaining <= 0:
+                    return
+                piece = clean[:remaining]
+                entries.append(piece)
+                remaining -= len(piece)
+
+            if str(agent) == "manager":
+                chat_records = self._read_session_file(session_dir / "chat.jsonl")
+                history_messages = self._history_messages(chat_records)
+                if len(history_messages) > recent_limit:
+                    has_compressed = True
+                for item in history_messages[-max(1, int(recent_limit)) :]:
+                    role = "用户" if item["role"] == "user" else "Agent"
+                    add_entry(f"[对话/{item['id']}] {role}：{str(item['content'])[:1_200]}")
+
+            for rec in recent_records:
+                add_entry(self._format_memory_record(rec, max_len=1_200))
+
+            if str(agent) == "planner":
+                states = [rec for rec in agent_logs if rec.get("tl") == "state" and int(rec.get("id", 0)) > cutoff]
+                for rec in states[-2:]:
+                    meta = rec.get("m") if isinstance(rec.get("m"), dict) else {}
+                    md = str(meta.get("markdown") or "")
+                    if md and remaining > 200:
+                        add_entry(f"[计划状态/{rec.get('id')}] {md[:min(2_400, remaining)]}")
+
+        log_text = str(log_summary.get("out") or "").strip() if log_summary else ""
+        req_text = str(request_summary.get("out") or "").strip() if request_summary else ""
+        if req_text == log_text:
+            req_text = ""
+        return {
+            "agent": str(agent),
+            "log_summary": log_text,
+            "request_summary": req_text,
+            "cutoff": cutoff,
+            "recent_entries": entries,
+            "has_memory": bool(log_text or req_text or entries),
+            "has_compressed_history": has_compressed,
+        }
+
+    def read_raw_history(
+        self,
+        workdir: str,
+        session_id: str,
+        *,
+        agent: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """只读读取保留在磁盘上的全部原始历史记录，不写入或创建任何文件。"""
+
+        if agent is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", str(agent)):
+            raise ValueError("非法智能体名称")
+        safe_id = self._safe_session_id(session_id)
+        session_dir = self.project_path(workdir) / "sessions" / safe_id
+        if not session_dir.is_dir():
+            return []
+        with self.lock:
+            log_paths: list[tuple[str, Path]] = []
+            raw_paths: list[tuple[str, Path]] = []
+            if agent is None:
+                log_paths.append(("chat", session_dir / "chat.jsonl"))
+                log_paths.append(("tasks", session_dir / "tasks.jsonl"))
+                for path in sorted(session_dir.glob("agents/*/log.jsonl")):
+                    log_paths.append((f"agent:{path.parent.name}", path))
+                for path in sorted(session_dir.glob("agents/*/raw.jsonl")):
+                    raw_paths.append((f"raw:{path.parent.name}", path))
+            else:
+                safe_agent = str(agent)
+                if safe_agent == "manager":
+                    log_paths.append(("chat", session_dir / "chat.jsonl"))
+                    log_paths.append(("tasks", session_dir / "tasks.jsonl"))
+                log_paths.append((f"agent:{safe_agent}", session_dir / "agents" / safe_agent / "log.jsonl"))
+                raw_paths.append((f"raw:{safe_agent}", session_dir / "agents" / safe_agent / "raw.jsonl"))
+
+            entries: list[dict[str, Any]] = []
+            for source, path in log_paths:
+                for rec in self._read_session_file(path):
+                    if rec.get("tl") == "memory" and rec.get("k") == "summary":
+                        continue
+                    entries.append({**rec, "_source": source})
+            for source, path in raw_paths:
+                for batch_idx, rec in enumerate(self._read_session_file(path), start=1):
+                    messages = rec.get("messages")
+                    if not isinstance(messages, list):
+                        continue
+                    summary_id = rec.get("summary_id")
+                    for msg_idx, message in enumerate(messages, start=1):
+                        if not isinstance(message, dict):
+                            continue
+                        text = self._raw_message_text(message)
+                        if not text:
+                            continue
+                        entries.append(
+                            {
+                                "id": f"raw-{rec.get('ag', 'unknown')}-{summary_id or batch_idx}-{msg_idx}",
+                                "ts": str(rec.get("ts") or ""),
+                                "ag": str(rec.get("ag") or ""),
+                                "tl": "raw_archive",
+                                "k": str(message.get("role") or "message"),
+                                "out": text,
+                                "m": {"summary_id": summary_id, "role": message.get("role")},
+                                "_source": source,
+                            }
+                        )
+        entries.sort(key=lambda item: (str(item.get("ts") or ""), str(item.get("id") or "")))
+        return entries
+
+    def search_raw_history(
+        self,
+        workdir: str,
+        session_id: str,
+        query: str,
+        *,
+        agent: str | None = None,
+        keywords: list[str] | None = None,
+        max_chars: int = 24_000,
+        max_hits: int = 24,
+    ) -> list[dict[str, Any]]:
+        """按关键词和语义片段在原始历史记录中检索最相关摘录。"""
+
+        terms = self._extract_search_terms(query, keywords or [])
+        primary = self.read_raw_history(workdir, session_id, agent=agent)
+        scored = self._score_raw_records(primary, terms, preferred_agent=agent)
+        matched = [item for item in scored if item["score"] > 0]
+        if agent is not None and len(matched) < 3:
+            seen_keys = {(str(item["id"]), str(item["source"])) for item in matched}
+            full = self.read_raw_history(workdir, session_id, agent=None)
+            for item in self._score_raw_records(full, terms, preferred_agent=agent):
+                key = (str(item["id"]), str(item["source"]))
+                if item["score"] > 0 and key not in seen_keys:
+                    seen_keys.add(key)
+                    matched.append(item)
+            matched.sort(key=lambda item: (-item["score"], item["order"]))
+
+        if matched:
+            selected = matched[: max(1, int(max_hits))]
+        else:
+            fallback_pool = primary or self.read_raw_history(workdir, session_id, agent=None)
+            selected = self._fallback_raw_samples(fallback_pool, max_hits=max_hits)
+
+        results: list[dict[str, Any]] = []
+        remaining = max(1_000, int(max_chars))
+        for item in selected:
+            if remaining <= 0:
+                break
+            excerpt = str(item["excerpt"])[: min(remaining, 2_200)]
+            if not excerpt:
+                continue
+            results.append(
+                {
+                    "id": item["id"],
+                    "ts": item["ts"],
+                    "ag": item["ag"],
+                    "tl": item["tl"],
+                    "k": item["k"],
+                    "source": item["source"],
+                    "score": item["score"],
+                    "excerpt": excerpt,
+                }
+            )
+            remaining -= len(excerpt)
+        return results
+
+    @staticmethod
+    def _raw_message_text(message: dict[str, Any]) -> str:
+        """把归档的原始对话消息展开为可检索文本。"""
+
+        content = message.get("content", "")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in {"text", "input_text"}:
+                    parts.append(str(item.get("text") or ""))
+                elif isinstance(item, dict) and item.get("type") in {"image", "input_image", "image_url"}:
+                    parts.append("[图片附件]")
+            content = "\n".join(parts)
+        text = str(content or "").strip()
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            text += "\n工具调用：" + json.dumps(tool_calls, ensure_ascii=False)
+        return text.strip()
+
+    @staticmethod
+    def _format_memory_record(rec: dict[str, Any], *, max_len: int = 1_600) -> str:
+        """将单条记忆记录格式化为可供角色阅读或检索的文本。"""
+
+        out = str(rec.get("out") or "").strip()
+        meta = rec.get("m") if isinstance(rec.get("m"), dict) else {}
+        extras: list[str] = []
+        for key in ("goal", "summary", "markdown", "questions", "answers", "tests", "issues", "data", "commands", "title"):
+            value = meta.get(key)
+            if value:
+                serialized = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                if serialized and serialized not in out:
+                    extras.append(f"{key}={serialized}")
+        body = out if not extras else (f"{out}\n" + "\n".join(extras) if out else "\n".join(extras))
+        header = f"[{rec.get('id')}] {rec.get('ag')}/{rec.get('tl')}/{rec.get('k')}"
+        return f"{header}\n{body[:max_len]}"
+
+    @staticmethod
+    def _extract_search_terms(query: str, keywords: list[str]) -> list[str]:
+        """从中文与英文问题中提取用于原始历史检索的关键词。"""
+
+        stop_words = {
+            "什么", "怎么", "如何", "为什么", "是否", "哪些", "哪个", "哪里", "多少",
+            "之前", "刚才", "以前", "历史", "记录", "记忆", "上下文", "缺失", "内容",
+            "信息", "详情", "具体", "一下", "一下吗", "请问", "帮忙", "查询", "查找",
+            "负责", "角色", "部分", "这个", "那个", "需要", "可以", "关于",
+        }
+        terms: list[str] = []
+        for kw in keywords:
+            clean = str(kw or "").strip()
+            if clean and clean.lower() not in {item.lower() for item in terms}:
+                terms.append(clean)
+        raw_query = str(query or "").strip()
+        for token in re.findall(r"[A-Za-z0-9_./:-]{2,}", raw_query):
+            if token.lower() not in {item.lower() for item in terms}:
+                terms.append(token)
+        for span in re.findall(r"[\u4e00-\u9fff]{2,}", raw_query):
+            if span not in stop_words and len(span) <= 8 and span not in terms:
+                terms.append(span)
+            for size in (4, 3, 2):
+                for idx in range(0, max(0, len(span) - size + 1)):
+                    gram = span[idx : idx + size]
+                    if gram not in stop_words and gram not in terms:
+                        terms.append(gram)
+                        if len(terms) >= 36:
+                            return terms
+        return terms[:36]
+
+    def _score_raw_records(
+        self,
+        records: list[dict[str, Any]],
+        terms: list[str],
+        *,
+        preferred_agent: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """计算每条原始历史记录与查询词的相关性，并截取命中点附近上下文。"""
+
+        scored: list[dict[str, Any]] = []
+        lower_terms = [term.lower() for term in terms if term]
+        for order, rec in enumerate(records):
+            text = self._format_memory_record(rec, max_len=24_000)
+            lower_text = text.lower()
+            score = 0.0
+            first_pos = -1
+            for term in lower_terms:
+                pos = lower_text.find(term)
+                if pos != -1:
+                    score += 3.0 if len(term) >= 4 else 1.5
+                    if first_pos == -1 or pos < first_pos:
+                        first_pos = pos
+            if score <= 0:
+                continue
+            if preferred_agent and str(rec.get("ag") or "") == preferred_agent:
+                score += 1.5
+            if rec.get("tl") in {"input", "guidance", "final", "state", "raw_archive"}:
+                score += 1.0
+            if first_pos >= 0 and len(text) > 2_000:
+                start = max(0, first_pos - 400)
+                end = min(len(text), first_pos + 1_600)
+                excerpt = ("…" if start > 0 else "") + text[start:end] + ("…" if end < len(text) else "")
+            else:
+                excerpt = text[:2_000]
+            scored.append(
+                {
+                    "id": rec.get("id"),
+                    "ts": str(rec.get("ts") or ""),
+                    "ag": str(rec.get("ag") or ""),
+                    "tl": str(rec.get("tl") or ""),
+                    "k": str(rec.get("k") or ""),
+                    "source": str(rec.get("_source") or ""),
+                    "score": score,
+                    "order": order,
+                    "excerpt": excerpt,
+                }
+            )
+        scored.sort(key=lambda item: (-item["score"], item["order"]))
+        return scored
+
+    def _fallback_raw_samples(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        max_hits: int = 16,
+    ) -> list[dict[str, Any]]:
+        """关键词未直接命中时，抽取关键状态及首尾原始记录交给查找会话判别。"""
+
+        if not records:
+            return []
+        picked_indices: list[int] = []
+        for idx, rec in enumerate(records):
+            if self._critical(rec) or rec.get("tl") == "raw_archive":
+                picked_indices.append(idx)
+        for idx in list(range(min(4, len(records)))) + list(range(max(0, len(records) - 6), len(records))):
+            if idx not in picked_indices:
+                picked_indices.append(idx)
+        picked_indices = sorted(dict.fromkeys(picked_indices))[-max(1, int(max_hits)) :]
+        samples: list[dict[str, Any]] = []
+        for order, idx in enumerate(picked_indices):
+            rec = records[idx]
+            samples.append(
+                {
+                    "id": rec.get("id"),
+                    "ts": str(rec.get("ts") or ""),
+                    "ag": str(rec.get("ag") or ""),
+                    "tl": str(rec.get("tl") or ""),
+                    "k": str(rec.get("k") or ""),
+                    "source": str(rec.get("_source") or ""),
+                    "score": 0.0,
+                    "order": order,
+                    "excerpt": self._format_memory_record(rec, max_len=1_600),
+                }
+            )
+        return samples
+
     def maybe_compress(
         self,
         workdir: str,

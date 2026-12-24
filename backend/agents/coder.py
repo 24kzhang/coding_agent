@@ -1139,7 +1139,8 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
                         break
                     preflight_issues = []
                     preflight_kind = ""
-                observation = graph._do_action(action, fs, shell, git, state)
+                dispatch_action = {**action, "_requester": "coder"} if tool == "ask_role_memory" else action
+                observation = graph._do_action(dispatch_action, fs, shell, git, state)
             observation = graph.model_store.redact(observation)
             if tool == "run_command" and not observation.get("cached") and observation.get("result"):
                 command = str(action.get("cmd") or "")
@@ -1157,6 +1158,8 @@ def coder(graph: AgentGraph, state: AgentState) -> AgentState:
             if action.get("_source_command"):
                 observation = {**observation, "adapted_from": graph.model_store.redact_text(action["_source_command"])}
             if observation.get("ok") and observation.get("content_available") is not False and not observation.get("cached") and observation.get("exists") is not False and tool == "read_file" and path not in visible_complete_paths:
+                diagnostic_progress = True
+            if observation.get("ok") and tool == "ask_role_memory" and observation.get("found"):
                 diagnostic_progress = True
             if observation.get("ok") and tool == "search_files":
                 hits = [json.dumps(hit, ensure_ascii=False, sort_keys=True) for hit in observation.get("hits", [])]

@@ -31,9 +31,14 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
     mcp_prompt = graph._mcp_prompt(state)
     observations: list[str] = []
     seen_actions: set[str] = set()
-    local_tools = {item["name"] for item in tool_specs() if item["mode"] != "finish"}
+    local_tools = {
+        item["name"]
+        for item in tool_specs()
+        if item["mode"] != "finish" and item["name"] != "ask_role_memory"
+    }
     final_text = ""
     model_name = str(getattr(getattr(client, "cfg", None), "model", "")).lower()
+    running_summary: dict | None = None
 
     for step in range(1, 7):
         messages = [
@@ -50,9 +55,17 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
                 + ("\n\n".join(observations[-4:]) if observations else "尚未调用 MCP 工具。"),
             },
         ]
+        if running_summary:
+            messages.insert(-1, running_summary)
         try:
-            messages = graph.model_store.redact(graph._role_context(state, "answer", messages))
+            messages = graph.model_store.redact(
+                messages if running_summary else graph._role_context(state, "answer", messages)
+            )
             messages, _ = graph._maybe_compact_messages(state, "answer", messages, client, output_limit=3_000)
+            running_summary = next(
+                (item for item in reversed(messages) if item.get("_memory_summary") == "request"),
+                running_summary,
+            )
             if isinstance(client, LlmClient):
                 data = client.chat_json(
                     messages,
@@ -76,7 +89,7 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
             if blocked:
                 observations.append("答疑角色已拒绝本地文件和命令工具。")
                 proposed = [item for item in proposed if item not in blocked]
-        actions = graph._normalize_mcp_actions(proposed, mcp_tools)
+        actions = graph._normalize_optional_actions(proposed, mcp_tools, allow_memory_recall=True)
         if not actions and not blocked and data.get("done") is True:
             final_text = _answer_summary(data.get("summary"), "MCP 查询已完成。")
             break
@@ -90,7 +103,7 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
         ):
             final_text = _synthesize_mcp_answer(graph, state, client, observations)
             break
-        observations.extend(graph._mcp_observations(state, "mcp", actions, seen_actions))
+        observations.extend(graph._optional_observations(state, "answer", actions, seen_actions))
 
     if not final_text:
         final_text = (
@@ -103,7 +116,7 @@ def answer(graph: AgentGraph, state: AgentState) -> AgentState:
 
 
 def _plain_answer(graph: AgentGraph, state: AgentState, client: object) -> str:
-    """处理未选择 MCP 的普通答疑，保持原有单轮、无工具行为。"""
+    """处理未选择 MCP 的普通答疑；支持压缩记忆与按需触发缺失上下文回查。"""
 
     messages = [
         {"role": "system", "content": ANSWER_PROMPT},
@@ -115,10 +128,7 @@ def _plain_answer(graph: AgentGraph, state: AgentState, client: object) -> str:
         },
     ]
     try:
-        messages = graph.model_store.redact(graph._role_context(state, "answer", messages))
-        messages, _ = graph._maybe_compact_messages(state, "answer", messages, client, output_limit=2_048)
-        text = client.chat(messages, temperature=0.2).strip()
-        graph._add_tokens(state, client.last_usage, agent="answer", model_id=str(getattr(getattr(client, "cfg", None), "id", "")), effort=str(getattr(client, "default_effort", "")))
+        text = graph._model_text(state, "answer", client, messages, temperature=0.2, max_tokens=2_048).strip()
     except LlmBalanceError:
         raise
     except LlmError as exc:

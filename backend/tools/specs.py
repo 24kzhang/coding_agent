@@ -64,6 +64,21 @@ def tool_specs() -> list[dict[str, Any]]:
         ("git_status", "读取 Git 工作区状态", {}, [], "allow", "read"),
         ("git_diff", "读取 Git 差异", {}, [], "allow", "read"),
         ("model_copy", "把已配置模型安全复制为 JSON 配置；目标必须位于交付项目的 .local/ 私密目录，默认 .local/model.json。自动写入忽略规则并限制权限；字段包含 id、base_url、model、api_key、protocol、timeout、default_effort、max_output_tokens、request_options、output_token_field。返回安全运行元信息，不返回地址与密钥。protocol 枚举为 auto、responses、chat_completions，按返回的真实值实现请求协议。应用从配置读取 request_options 原样合入请求，输出预算使用 output_token_field 指定字段并受 max_output_tokens 钳制；不能猜测供应商参数、选择其他目录或把格式当成 TOML", {"model_id": string, "target": string}, ["model_id"], "allow", "write"),
+        (
+            "ask_role_memory",
+            "发现上下文记忆因压缩或交接摘要精简而缺失时，向负责该部分记忆的角色询问（manager 负责对话与需求约束、planner 负责计划与选择、repo 负责仓库结构、coder 负责既往代码修改与命令、verifier 负责测试与审查结果、answer 负责答疑与外部查询、doc 负责文档）；若负责角色在压缩/活跃记忆中也找不到，系统会自动开启一次性临时会话检索保留的原始历史记录并只返回精炼答案，不占用或污染记忆上下文",
+            {
+                "target_role": {
+                    "type": "string",
+                    "enum": ["manager", "planner", "repo", "coder", "verifier", "answer", "doc"],
+                },
+                "question": {"type": "string", "minLength": 1, "maxLength": 1_000},
+                "keywords": {"type": "array", "items": string, "maxItems": 8},
+            },
+            ["target_role", "question"],
+            "allow",
+            "read",
+        ),
         ("finish", "所有实现与检查完成后提交中文摘要", {"summary": string}, ["summary"], "allow", "finish"),
     ]
     return [
